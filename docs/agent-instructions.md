@@ -18,7 +18,9 @@ Copy this into `~/.claude/CLAUDE.md`, your project's `CLAUDE.md`, `AGENTS.md` fo
 You have access to Mnemos via six MCP tools. Four are hot-path CRUD used on
 every session: `memory_store`, `memory_search`, `memory_get`, `memory_update`.
 Two are maintenance tools used rarely: `memory_bulk_rewrite` (pattern-based
-find-and-replace across many memories with dry-run preview) and
+find-and-replace across many memories: a dry run returns a preview and a
+`confirm_token`, the write repeats the same arguments with `dry_run=false` and
+that token, and `mnemos undo <op_id>` reverses it) and
 `memory_list_tags` (schema introspection for existing tag conventions). Use
 them proactively.
 
@@ -89,7 +91,9 @@ Copy this instead if you set `MNEMOS_CML_MODE=off`:
 You have access to Mnemos via six MCP tools. Four are hot-path CRUD used on
 every session: `memory_store`, `memory_search`, `memory_get`, `memory_update`.
 Two are maintenance tools used rarely: `memory_bulk_rewrite` (pattern-based
-find-and-replace across many memories with dry-run preview) and
+find-and-replace across many memories: a dry run returns a preview and a
+`confirm_token`, the write repeats the same arguments with `dry_run=false` and
+that token, and `mnemos undo <op_id>` reverses it) and
 `memory_list_tags` (schema introspection for existing tag conventions). Use
 them proactively.
 

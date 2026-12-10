@@ -248,6 +248,26 @@ def cleanup_stale_links(conn, execute: bool = True):
 
 
 
+def prune_retrieval_log(conn, execute: bool = True, days: "int | None" = None):
+    """Delete retrieval_log rows older than MNEMOS_RETRIEVAL_LOG_DAYS (default
+    365). The log keeps query text verbatim; retention is a property of the
+    database, so every namespace is pruned. A dry run counts."""
+    from ..constants import RETRIEVAL_LOG_RETENTION_DAYS
+    days = RETRIEVAL_LOG_RETENTION_DAYS if days is None else max(1, int(days))
+    where = "retrieved_at < datetime('now', 'localtime', ?)"
+    arg = (f"-{days} days",)
+    try:
+        if execute:
+            n = conn.execute(f"DELETE FROM retrieval_log WHERE {where}", arg).rowcount
+            if n:
+                conn.commit()
+        else:
+            n = conn.execute(f"SELECT COUNT(*) FROM retrieval_log WHERE {where}", arg).fetchone()[0]
+        return n
+    except sqlite3.OperationalError:
+        return 0
+
+
 # --- Main orchestrator ---
 
 def run_nyx_cycle(
@@ -455,11 +475,16 @@ def run_nyx_cycle(
         if dead_cache:
             log(f"  {verb}dropped {dead_cache} dead scan-cache rows")
 
+        pruned = prune_retrieval_log(conn, execute=execute)
+        if pruned:
+            log(f"  {verb}pruned {pruned} retrieval-log rows past retention")
+
         phase_stats["phase6"] = {
             "orphans_cleaned": orphaned,
             "access_decayed": decayed,
             "importance_demoted": demoted,
             "stale_links_removed": stale_links,
+            "retrieval_log_pruned": pruned,
         }
 
     elapsed = time.time() - start_time

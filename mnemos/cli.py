@@ -139,6 +139,24 @@ def cmd_update(mnemos, args):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+def cmd_undo(mnemos, args):
+    result = mnemos.undo(args.op_id, force=args.force)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if "error" in result:
+        sys.exit(1)
+
+
+def cmd_history(mnemos, args):
+    rows = mnemos.history(op_id=args.op, memory_id=args.id, limit=args.limit)
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        old = str(r["old_value"])
+        print(f"{r['created_at']}  {r['op_id']}  {r['operation']}  #{r['memory_id']} "
+              f"{r['field']}: {old[:80]}{' ...' if len(old) > 80 else ''}")
+
+
 def cmd_delete(mnemos, args):
     result = mnemos.delete(args.id, hard=args.hard)
     print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -469,6 +487,19 @@ def main(argv=None):
                    choices=["valid_from", "valid_until", "subcategory"],
                    help="Unset a field (repeatable); clearing valid_until restores a memory to default search")
     p.set_defaults(fn=cmd_update)
+
+    p = sub.add_parser("undo", help="Restore the values one operation (update, bulk rewrite, series expiry) overwrote")
+    p.add_argument("op_id")
+    p.add_argument("--force", action="store_true",
+                   help="Restore even if the fields were changed again since")
+    p.set_defaults(fn=cmd_undo)
+
+    p = sub.add_parser("history", help="Recorded previous field values, newest first")
+    p.add_argument("--op", help="Only this operation id")
+    p.add_argument("--id", type=int, help="Only this memory")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_history)
 
     # delete
     p = sub.add_parser("delete", help="Archive (default) or hard-delete a memory")

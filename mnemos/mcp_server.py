@@ -14,6 +14,7 @@ Storage backend is configurable via environment:
   MNEMOS_NAMESPACE=default        (multi-user namespace)
 """
 
+import hmac
 import json
 import os
 import sys
@@ -23,9 +24,9 @@ from collections import OrderedDict
 
 from .core import Mnemos
 from . import _resource, __version__
-from .constants import DEFAULT_SELF, DEFAULT_AGENT
+from .constants import DEFAULT_SELF, DEFAULT_AGENT, SELF_TOKENS, SESSIONS_MAX, agent_slug
 from .constants import (
-    DEFAULT_PROJECTS, VALID_TYPES, VALID_LAYERS, DEFAULT_NAMESPACE,
+    DEFAULT_PROJECTS, VALID_TYPES, VALID_LAYERS, VALID_STATUSES, DEFAULT_NAMESPACE,
     CML_MODE, DEFAULT_TOOL_USAGE_LOG,
 )
 
@@ -138,7 +139,7 @@ TOOL_DEFINITIONS = [
                 "status": {"type": "string", "default": "active"},
                 "valid_only": {"type": "boolean", "default": True, "description": "Only currently valid memories (valid_from <= today < valid_until), including linked expansion. Pass false to retrieve history: expired or not-yet-valid memories."},
                 "search_mode": {"type": "string", "enum": ["fts", "vec", "hybrid"]},
-                "limit": {"type": "integer", "default": 20, "maximum": 50},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50},
                 "expand_merged": {"type": "boolean", "default": False, "description": "Tier-2 recall: enrich consolidated memories with their source originals (filtered to currently valid ones)"},
                 "snippet_chars": {"type": "integer", "minimum": 50, "maximum": 2000, "description": "If set, replace result content with a query-matched window of ~this many characters (FTS5 snippet for FTS hits, head slice for vec-only hits). Major token-budget saver when hits are inside large consolidated memories."},
                 "include_linked": {"type": "boolean", "default": False, "description": "Fold linked memories into each result as summaries. BFS traversal up to linked_depth hops. Saves round-trips when tracing relationships."},
@@ -151,12 +152,18 @@ TOOL_DEFINITIONS = [
     {
         "name": "memory_bulk_rewrite",
         "description": (
-            "Find-and-replace across memories in one call. Default dry_run=true returns a preview "
-            "(matched count, affected count, per-memory before/after snippets) without touching the DB. "
-            "Set dry_run=false to commit. max_affected caps the operation: if more memories would "
-            "change than the cap, the call errors out without writing anything (prevents runaway "
-            "rewrites). Re-embeds every modified memory. Namespace-scoped, active-only. "
-            "Use_regex=true switches from plain substring to Python regex syntax."
+            "Find-and-replace across memories in two calls. First call with dry_run=true (the "
+            "default): returns a preview (matched count, affected count, per-memory before/after "
+            "snippets) and a confirm_token, without touching the DB. To commit, repeat the SAME "
+            "arguments with dry_run=false and that confirm_token; the token is single-use, expires "
+            "after 10 minutes and is refused if the arguments or the matched memories changed. "
+            "max_affected (at most 500) caps the operation: above it the call errors out without "
+            "writing anything. A rewrite that would leave a memory empty is refused unless "
+            "allow_blank=true. The commit is one transaction; the previous content of every row "
+            "is kept in history and the response carries an op_id that `mnemos undo <op_id>` "
+            "reverses. Re-embeds every modified memory. Namespace-scoped (the user's store; self "
+            "is not accepted), active-only. use_regex=true switches from plain substring to "
+            "Python regex syntax; a regex scan is cut off after a few seconds."
         ),
         "inputSchema": {
             "type": "object",
@@ -165,8 +172,10 @@ TOOL_DEFINITIONS = [
                 "replacement": {"type": "string", "description": "Text to replace with. Empty string allowed for deletion."},
                 "project": {"type": "string", "description": "Optional: only rewrite memories in this project"},
                 "tags": {"type": "string", "description": "Optional: only rewrite memories whose tags contain this substring"},
-                "dry_run": {"type": "boolean", "default": True, "description": "If true (default), return preview without writing. If false, commit."},
-                "max_affected": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Abort without writing if more memories would change than this"},
+                "dry_run": {"type": "boolean", "default": True, "description": "If true (default), return a preview and a confirm_token without writing. If false, commit; needs confirm_token."},
+                "confirm_token": {"type": "string", "description": "Token from the dry run of the same arguments; required when dry_run=false"},
+                "allow_blank": {"type": "boolean", "default": False, "description": "Allow a rewrite that leaves a memory's content empty"},
+                "max_affected": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Abort without writing if more memories would change than this (values above 500 count as 500)"},
                 "use_regex": {"type": "boolean", "default": False, "description": "Treat pattern as Python regex instead of plain substring"},
                 "preview_chars": {"type": "integer", "default": 120, "minimum": 40, "maximum": 500, "description": "Chars of context around each match in the preview"},
             },
@@ -197,16 +206,17 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "memory_update",
-        "description": "Update fields of an existing memory.",
+        "description": "Update fields of an existing memory. The previous values are kept in history; the response lists the fields written and an op_id that `mnemos undo <op_id>` reverses.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "id": {"type": "integer"},
                 "content": {"type": "string"},
                 "project": {"type": "string"},
                 "tags": {"type": "string"},
                 "importance": {"type": "integer", "minimum": 1, "maximum": 10},
-                "status": {"type": "string", "enum": ["active", "archived"]},
+                "status": {"type": "string", "enum": sorted(VALID_STATUSES)},
                 "type": {"type": "string", "enum": list(sorted(VALID_TYPES))},
                 "layer": {"type": "string", "enum": list(sorted(VALID_LAYERS))},
                 "subcategory": {"type": ["string", "null"], "description": "null or empty string clears it"},
@@ -225,8 +235,21 @@ TOOL_DEFINITIONS = [
 # --- Self memory (v10.42.0) ---
 # `self: true` on a tool call points it at the agent's own namespace
 # (self:<agent>) instead of the user's store. The flag is only advertised,
-# and only honoured, when MNEMOS_SELF is on. bulk_rewrite stays out: an
+# and only honoured, when MNEMOS_SELF is on. bulk_rewrite refuses it: an
 # unattended mass rewrite of an agent's self-model is not a thing to offer.
+#
+# Who the agent is, one rule (v10.45.0):
+#   - stdio: the clientInfo.name declared at initialize, else MNEMOS_AGENT.
+#   - HTTP, request in a session: the name fixed when that session was
+#     initialized (clientInfo.name, else the User-Agent product token sent
+#     with initialize). Later requests cannot change it.
+#   - HTTP, request without Mcp-Session-Id: the User-Agent product token.
+#   - HTTP, request with a session id this process does not know (expired,
+#     evicted, issued before a restart): no identity, self calls refused.
+#   - MNEMOS_SELF_TOKENS set (HTTP only): the X-Mnemos-Self-Token header
+#     names the agent and must agree with the session's name.
+# Without tokens this is a naming convention, not isolation: any client on
+# the port can declare any name.
 SELF_TOOLS = frozenset({
     "memory_store", "memory_search", "memory_get", "memory_update", "memory_list_tags",
 })
@@ -238,7 +261,7 @@ _SELF_PROPERTY = {
         "store: memories the agent keeps about itself, traits and observed habits, "
         "commitments about its own behaviour, each with the episode behind it. Same "
         "database, separate namespace. The agent is the name the client declared in "
-        "initialize (clientInfo.name), or MNEMOS_AGENT when it declared none."
+        "initialize (clientInfo.name), fixed for the session. Must be a JSON boolean."
     ),
 }
 if DEFAULT_SELF:
@@ -247,26 +270,29 @@ if DEFAULT_SELF:
             _tool["inputSchema"]["properties"]["self"] = _SELF_PROPERTY
 
 # An MCP client names itself once, in initialize. The shared HTTP server sees
-# many clients, so the name is kept per Mcp-Session-Id (bounded, oldest out);
-# a stdio server has exactly one client for its lifetime.
-_SESSION_AGENTS: "OrderedDict[str, str]" = OrderedDict()
-_SESSION_AGENTS_MAX = 512
+# many clients, so the name is kept per Mcp-Session-Id (bounded, least
+# recently used out; an evicted session is unknown, never renamed); a stdio
+# server has exactly one client for its lifetime.
+_SESSION_AGENTS: "OrderedDict[str, str | None]" = OrderedDict()
 _STDIO_AGENT: list = []
 _AGENT_LOCK = threading.Lock()
 
 
-def _remember_agent(session_id, client_info):
+def _declared_name(client_info):
     name = client_info.get("name") if isinstance(client_info, dict) else None
-    if not isinstance(name, str) or not name.strip():
-        return
+    return name.strip() if isinstance(name, str) and agent_slug(name) else None
+
+
+def _remember_agent(session_id, client_info, client_hint=None):
+    name = _declared_name(client_info)
     with _AGENT_LOCK:
         if session_id:
-            _SESSION_AGENTS[session_id] = name
+            _SESSION_AGENTS[session_id] = name or client_hint or None
             _SESSION_AGENTS.move_to_end(session_id)
-            while len(_SESSION_AGENTS) > _SESSION_AGENTS_MAX:
+            while len(_SESSION_AGENTS) > SESSIONS_MAX:
                 _SESSION_AGENTS.popitem(last=False)
         else:
-            _STDIO_AGENT[:] = [name]
+            _STDIO_AGENT[:] = [name] if name else []
 
 
 def client_hint_from_user_agent(user_agent):
@@ -278,26 +304,64 @@ def client_hint_from_user_agent(user_agent):
     if not isinstance(user_agent, str):
         return None
     token = user_agent.strip().split(" ", 1)[0].split("/", 1)[0].strip()
-    return token or None
+    return token if agent_slug(token) else None
 
 
-def _agent_for(session_id, client_hint=None):
-    with _AGENT_LOCK:
-        if session_id and session_id in _SESSION_AGENTS:
-            return _SESSION_AGENTS[session_id]
-        if _STDIO_AGENT:
-            return _STDIO_AGENT[0]
-    return client_hint or DEFAULT_AGENT
+def _token_owner(token):
+    if not isinstance(token, str) or not token:
+        return None
+    owner = None
+    for agent, secret in SELF_TOKENS.items():
+        if hmac.compare_digest(token.encode(), secret.encode()):
+            owner = agent
+    return owner
 
 
-def _self_target(mnemos, session_id, client_hint=None):
+def _resolve_agent(session_id, client_hint, self_token, transport):
+    """(agent, None) or (None, reason), per the rule above."""
+    if transport != "http":
+        with _AGENT_LOCK:
+            name = _STDIO_AGENT[0] if _STDIO_AGENT else None
+        name = name or DEFAULT_AGENT
+        if not name:
+            return None, ("no agent identity: the client declared no clientInfo.name on "
+                          "initialize and MNEMOS_AGENT is unset")
+        return name, None
+    if session_id:
+        with _AGENT_LOCK:
+            known = session_id in _SESSION_AGENTS
+            name = _SESSION_AGENTS.get(session_id)
+            if known:
+                _SESSION_AGENTS.move_to_end(session_id)
+        if not known:
+            return None, ("no agent identity: this server does not know the session "
+                          "(expired, or issued before a restart); reconnect the MCP "
+                          "client so it initializes again")
+        if not name:
+            return None, ("no agent identity: the session was initialized without a "
+                          "clientInfo.name or User-Agent")
+    else:
+        name = client_hint
+    if SELF_TOKENS:
+        owner = _token_owner(self_token)
+        if owner is None:
+            return None, ("self memory on this server needs the agent's token in the "
+                          "X-Mnemos-Self-Token header")
+        if session_id and agent_slug(name) != owner:
+            return None, "the self token belongs to a different agent than this session"
+        return owner, None
+    if not name:
+        return None, ("no agent identity: no session, and no User-Agent to name the client")
+    return name, None
+
+
+def _self_target(mnemos, session_id, client_hint=None, self_token=None, transport="stdio"):
     """The Mnemos view a self=true call runs against, or (None, reason)."""
     if not DEFAULT_SELF:
         return None, "self memory is off on this server: set MNEMOS_SELF=1 to enable it"
-    agent = _agent_for(session_id, client_hint)
+    agent, reason = _resolve_agent(session_id, client_hint, self_token, transport)
     if not agent:
-        return None, ("no agent identity: the client declared no clientInfo.name on "
-                      "initialize, sent no User-Agent, and MNEMOS_AGENT is unset")
+        return None, reason
     return mnemos.self_view(agent), None
 
 
@@ -342,10 +406,12 @@ def tool_bulk_rewrite(mnemos, params):
         replacement=params.get("replacement", ""),
         project=params.get("project"),
         tags=params.get("tags"),
-        dry_run=params.get("dry_run", True),
+        dry_run=params.get("dry_run", True) is not False,
         max_affected=params.get("max_affected", 50),
-        use_regex=params.get("use_regex", False),
+        use_regex=params.get("use_regex", False) is True,
         preview_chars=params.get("preview_chars", 120),
+        confirm_token=params.get("confirm_token"),
+        allow_blank=params.get("allow_blank", False) is True,
     )
 
 
@@ -370,12 +436,22 @@ def tool_get(mnemos, params):
 # Fields a caller may want to unset. null or "" clears them; omitting the key
 # leaves them alone. Every other field treats None as "not provided".
 NULLABLE_FIELDS = frozenset({"valid_from", "valid_until", "subcategory"})
+# What a caller may set through memory_update. Bookkeeping columns
+# (access_count, last_accessed, last_confirmed) are the server's to write.
+UPDATE_ARGS = frozenset({
+    "content", "project", "tags", "importance", "status", "type", "layer",
+    "subcategory", "valid_from", "valid_until", "verified", "confirmed",
+    "consolidation_lock",
+})
 
 
 def tool_update(mnemos, params):
     mid = params.get("id")
     if mid is None:
         return {"error": "id is required"}
+    unknown = sorted(k for k in params if k != "id" and k not in UPDATE_ARGS)
+    if unknown:
+        return {"error": f"memory_update does not accept {unknown}"}
     fields = {}
     for key, value in params.items():
         if key == "id":
@@ -491,7 +567,22 @@ def _server_info():
     return {"name": "mnemos", "version": __version__}
 
 
-def handle_message(mnemos, msg, session_id=None, client_hint=None):
+def _error(id_, code, message):
+    return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+
+
+def _tool_error(id_, message):
+    return {
+        "jsonrpc": "2.0", "id": id_,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps({"error": message})}],
+            "isError": True,
+        },
+    }
+
+
+def handle_message(mnemos, msg, session_id=None, client_hint=None,
+                   self_token=None, transport="stdio"):
     """Transport-agnostic JSON-RPC dispatch.
 
     Returns the response dict for a request, or None for notifications and
@@ -500,9 +591,12 @@ def handle_message(mnemos, msg, session_id=None, client_hint=None):
     client handle (Mcp-Session-Id on HTTP, None on stdio) and `client_hint`
     the client's self-description outside the protocol (the User-Agent
     product on HTTP); both only matter for the self namespace, which needs
-    to know who is asking.
+    to know who is asking. `self_token` is the X-Mnemos-Self-Token header
+    and `transport` "http" or "stdio", which select the identity rule.
     """
-    response = _dispatch(mnemos, msg, session_id, client_hint)
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "Invalid Request")
+    response = _dispatch(mnemos, msg, session_id, client_hint, self_token, transport)
     # 2026-07-28 additive result envelope; legacy clients ignore the extra
     # keys. An initialize result (has protocolVersion) stays legacy-shaped.
     if response is not None:
@@ -518,13 +612,22 @@ def handle_message(mnemos, msg, session_id=None, client_hint=None):
     return response
 
 
-def _dispatch(mnemos, msg, session_id=None, client_hint=None):
+def _dispatch(mnemos, msg, session_id=None, client_hint=None,
+              self_token=None, transport="stdio"):
     method = msg.get("method", "")
     id_ = msg.get("id")
-    params = msg.get("params", {})
+    params = msg.get("params")
 
     if id_ is None:
         return None
+    if not isinstance(id_, (str, int, float)) or isinstance(id_, bool):
+        return _error(None, -32600, "Invalid Request: id must be a string or number")
+    if not isinstance(method, str):
+        return _error(id_, -32600, "Invalid Request: method must be a string")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _error(id_, -32602, "Invalid params: params must be an object")
 
     requested = ((params or {}).get("_meta") or {}).get(META_PROTOCOL)
     if requested is not None and not protocol_supported(requested):
@@ -559,7 +662,8 @@ def _dispatch(mnemos, msg, session_id=None, client_hint=None):
                 "serverInfo": _server_info(),
             },
         }
-        _remember_agent(session_id, params.get("clientInfo"))
+        _remember_agent(session_id, params.get("clientInfo"),
+                        client_hint if transport == "http" else None)
         _maybe_warmup(mnemos)
         return response
 
@@ -572,40 +676,38 @@ def _dispatch(mnemos, msg, session_id=None, client_hint=None):
 
     if method == "tools/call":
         tool_name = params.get("name", "")
-        tool_args = params.get("arguments", {})
+        tool_args = params.get("arguments")
+        handler = TOOL_DISPATCH.get(tool_name) if isinstance(tool_name, str) else None
         # Opt-in tool-usage logging: if enabled, record tool_name +
         # timestamp. No arguments, no content. Useful for health-check
         # tooling that wants to answer "was the server responsive?"
-        # without parsing MCP transport logs.
+        # without parsing MCP transport logs. Only real tool names land.
         if DEFAULT_TOOL_USAGE_LOG:
             try:
-                mnemos.store.log_tool_usage(tool_name)
+                mnemos.store.log_tool_usage(tool_name if handler else "unknown")
             except Exception:
                 pass
-        handler = TOOL_DISPATCH.get(tool_name)
         if not handler:
-            return {
-                "jsonrpc": "2.0", "id": id_,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": f"Unknown tool: {tool_name}"})}],
-                    "isError": True,
-                },
-            }
+            shown = tool_name[:80] if isinstance(tool_name, str) else type(tool_name).__name__
+            return _tool_error(id_, f"Unknown tool: {shown}")
+        if tool_args is None:
+            tool_args = {}
+        if not isinstance(tool_args, dict):
+            return _tool_error(id_, "arguments must be an object")
         target = mnemos
         use_self = False
-        if isinstance(tool_args, dict) and "self" in tool_args:
+        if "self" in tool_args:
             tool_args = dict(tool_args)
-            use_self = bool(tool_args.pop("self"))
+            use_self = tool_args.pop("self")
+            if not isinstance(use_self, bool):
+                return _tool_error(id_, "self must be a boolean (true or false)")
+        if use_self and tool_name not in SELF_TOOLS:
+            return _tool_error(id_, f"{tool_name} does not accept self=true")
         if use_self:
-            target, reason = _self_target(mnemos, session_id, client_hint)
+            target, reason = _self_target(mnemos, session_id, client_hint,
+                                          self_token, transport)
             if target is None:
-                return {
-                    "jsonrpc": "2.0", "id": id_,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": reason})}],
-                        "isError": True,
-                    },
-                }
+                return _tool_error(id_, reason)
         try:
             result = handler(target, tool_args)
             if use_self and isinstance(result, dict):
@@ -623,18 +725,9 @@ def _dispatch(mnemos, msg, session_id=None, client_hint=None):
             traceback.print_exc(file=sys.stderr)
             sys.stderr.flush()
             brief = f"{type(e).__name__}: {str(e)[:300]}"
-            return {
-                "jsonrpc": "2.0", "id": id_,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": brief})}],
-                    "isError": True,
-                },
-            }
+            return _tool_error(id_, brief)
 
-    return {
-        "jsonrpc": "2.0", "id": id_,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
-    }
+    return _error(id_, -32601, f"Method not found: {method[:80]}")
 
 
 def read_msg():

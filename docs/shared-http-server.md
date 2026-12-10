@@ -23,11 +23,45 @@ mnemos serve --unix "$XDG_RUNTIME_DIR/mnemos.sock"
 ```
 
 Binding non-local addresses is refused unless `MNEMOS_HTTP_ALLOW_NONLOCAL=1`
-is set. There is no auth: keep it on localhost or a 0600 unix socket.
+is set. There is no auth: keep it on localhost or a 0600 unix socket (the
+socket is created 0600 from the start, and an existing path that is not a
+socket is never replaced).
 
-Concurrent requests from different harnesses are serialized through one
+What a request must look like (anything else is refused before the body is
+read):
+
+- `POST` to `/` (or `/mcp`), `Content-Type: application/json`, a valid
+  `Content-Length` no larger than `MNEMOS_HTTP_MAX_BODY` (default 4 MiB);
+- over TCP, a `Host` header naming a loopback address (`127.0.0.1`,
+  `localhost`, `::1`) or the bind host, which defeats DNS rebinding;
+- no `Origin` header unless that origin is listed in
+  `MNEMOS_HTTP_ALLOWED_ORIGINS` (comma-separated, default empty), so a web
+  page open in a local browser cannot post to the server.
+
+An idle or stalled connection is closed after `MNEMOS_HTTP_TIMEOUT` seconds
+(default 60). A malformed JSON-RPC message gets a JSON-RPC error.
+
+Concurrent tool calls from different harnesses are serialized through one
 process-wide dispatch lock, so two busy clients queue briefly instead of
-running unbounded concurrent ONNX sessions.
+running unbounded concurrent ONNX sessions. A regex passed to
+`memory_bulk_rewrite` runs in a child process that is killed after
+`MNEMOS_BULK_REWRITE_TIMEOUT` seconds (default 10), so no single call holds
+the lock longer than that plus its own work.
+
+Self memory (`MNEMOS_SELF=1`) names each agent by the `clientInfo.name` of its
+session, fixed at `initialize`; see the README for the full rule. Without
+`MNEMOS_SELF_TOKENS` that is a naming convention every local client can
+claim. With `MNEMOS_SELF_TOKENS="claude-code=<secret>"` a self call needs
+`X-Mnemos-Self-Token: <secret>`; in Claude Code that is a `headers` entry on
+the server:
+
+```json
+"agent-memory": {
+  "type": "http",
+  "url": "http://127.0.0.1:8377/",
+  "headers": {"X-Mnemos-Self-Token": "<secret>"}
+}
+```
 
 ## systemd user unit
 

@@ -6,6 +6,97 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.45.0] - 2026-12-10 (write safety, bounded regex, HTTP request checks)
+
+BEHAVIOUR CHANGE: `memory_bulk_rewrite` needs two calls, `memory_update`
+accepts only its documented fields, and the shared HTTP server refuses
+requests that do not look like a local MCP client.
+
+A review of the MCP surface found that a single bulk rewrite could empty a
+whole namespace with no way back short of a backup, that a regex supplied to
+it could stall the shared server indefinitely, that several documented limits
+were advisory only, and that the HTTP transport accepted any request shape
+from any origin.
+
+### Changed
+- `memory_bulk_rewrite`: a dry run (the default) now returns a `confirm_token`.
+  A write must repeat the same arguments with `dry_run=false` and that token.
+  The token is single-use, expires after `MNEMOS_BULK_REWRITE_TOKEN_TTL`
+  seconds (default 600), and is bound to the namespace, the arguments and the
+  rows previewed; if any of them changed the write is refused. `max_affected`
+  is clamped to 500 in code. A result that would leave a memory empty is
+  refused unless `allow_blank=true`. The `tags` filter matches literally (LIKE
+  wildcards are escaped). The whole rewrite commits in one transaction.
+- `memory_bulk_rewrite` refuses `self=true`, as documented.
+- A regex scan runs in a child process killed after
+  `MNEMOS_BULK_REWRITE_TIMEOUT` seconds (default 10, read per call). The old
+  signal-based limit never fired on the HTTP server's worker threads.
+- `memory_update`: `status` must be `active` or `archived`; `type` and `layer`
+  must be valid; `valid_from`/`valid_until` must be ISO dates (or null to
+  clear); `access_count`, `last_accessed` and `last_confirmed` are no longer
+  accepted from callers, nor is any other unknown field (error instead of a
+  silent drop); the response lists only fields actually written. The same
+  date check applies to `memory_store`.
+- Self memory: `self` must be a JSON boolean. On the HTTP server the agent
+  name is fixed when the session initializes; a later request cannot change
+  it through its User-Agent, and a request with a session id the server does
+  not know (expired, evicted, or from before a restart) gets no identity for
+  self calls instead of falling back to another name. Sessions and per-agent
+  store handles are bounded (`MNEMOS_SESSIONS_MAX`, `MNEMOS_SELF_VIEWS_MAX`)
+  with least-recently-used eviction that closes the evicted connection.
+- Dated-series expiry at store time only fires when the new memory is itself
+  valid today, and only against an older entry with the same series key,
+  project and subcategory.
+- `memory_search`: `limit` is clamped to 1..50 and `snippet_chars` to
+  50..2000 in code. Tool-usage logging records only real tool names
+  (`unknown` otherwise).
+- HTTP transport: only `POST` to `/` or `/mcp` with `Content-Type:
+  application/json`; over TCP the `Host` must be a loopback name or the bind
+  host; a request carrying an `Origin` header is refused unless the origin is
+  in `MNEMOS_HTTP_ALLOWED_ORIGINS`; bodies over `MNEMOS_HTTP_MAX_BODY`
+  (default 4 MiB) and invalid `Content-Length` values are refused before
+  reading; idle connections close after `MNEMOS_HTTP_TIMEOUT` seconds (default
+  60); malformed JSON-RPC gets a JSON-RPC error. `tools/list` and
+  `server/discover` no longer wait for the dispatch lock. The unix socket is
+  created under a restrictive umask and an existing path that is not a socket
+  is never removed.
+- New databases (and `mnemos backup` snapshots) are created mode 0600, and the
+  store sets WAL journal mode explicitly (a no-op on a database already in
+  WAL, which the code has always assumed).
+
+### Added
+- `memory_history` table: `memory_update`, `memory_bulk_rewrite` and
+  dated-series expiry record the previous value of every field they change,
+  with an operation id, namespace and timestamp. `Mnemos.undo(op_id)` /
+  `mnemos undo OP_ID [--force]` restores them in one transaction (refused if a
+  field changed again since, unless forced) and is itself undoable;
+  `mnemos history [--op ID] [--id N]` lists entries. Write responses carry the
+  `op_id`.
+- `MNEMOS_SELF_TOKENS="agent=secret,..."`: optional shared secrets for self
+  namespaces on the HTTP server, checked against the `X-Mnemos-Self-Token`
+  header. Unset, self namespaces stay a naming convention, and the README now
+  says so.
+- `retrieval_log.namespace`: new rows record the namespace of the search;
+  existing rows are backfilled from the memory they returned when the column
+  is added. `retrieval-report` and `mark-cited --uncited-zero` work on the
+  current namespace only.
+- Nyx phase 6 prunes retrieval-log rows older than `MNEMOS_RETRIEVAL_LOG_DAYS`
+  (default 365). Search never prunes.
+
+### Migration
+Automatic on first open: `CREATE TABLE memory_history` and two indexes,
+`ALTER TABLE retrieval_log ADD COLUMN namespace` with a one-time backfill, and
+an index on `retrieval_log(retrieved_at)`. No change to `memories` or the
+vector tables.
+
+### Docs
+- README: the transaction sentence now says what is one transaction and what
+  is not; self memory is described as a naming convention unless tokens are
+  configured; the identity rule is spelled out. `docs/shared-http-server.md`
+  lists the request requirements. `docs/ARCHITECTURE.md` notes that `verified`
+  and `importance >= 9`, the flags that protect a memory from automatic
+  expiry, can be set by any caller.
+
 ## [10.44.0] - 2026-11-10 (weave stores links only)
 
 BEHAVIOUR CHANGE: phase 3 (weave) no longer stores bridge memories unless asked.

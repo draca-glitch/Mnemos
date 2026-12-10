@@ -21,10 +21,11 @@ def _mnemos(store, log=True):
                   enable_contradiction_detection=False, enable_rerank=False)
 
 
-def _seed_event(conn, query, ids, at="2026-10-30 12:00:00"):
+def _seed_event(conn, query, ids, at="2026-10-30 12:00:00", ns="t"):
     conn.executemany(
-        "INSERT INTO retrieval_log (memory_id, query, retrieved_at) VALUES (?, ?, ?)",
-        [(mid, query, at) for mid in ids])
+        "INSERT INTO retrieval_log (memory_id, query, retrieved_at, namespace) "
+        "VALUES (?, ?, ?, ?)",
+        [(mid, query, at, ns) for mid in ids])
     conn.commit()
 
 

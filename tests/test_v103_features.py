@@ -51,7 +51,8 @@ class TestBulkRewrite:
 
     def test_commit_writes_changes(self, m):
         m.store_memory(skip_dedup=True, project="p", content="F: hello world")
-        m.bulk_rewrite("world", "earth", dry_run=False)
+        token = m.bulk_rewrite("world", "earth", dry_run=True)["confirm_token"]
+        m.bulk_rewrite("world", "earth", dry_run=False, confirm_token=token)
         row = m.store._get_conn().execute(
             "SELECT content FROM memories WHERE content LIKE '%earth%'"
         ).fetchone()
@@ -81,8 +82,10 @@ class TestBulkRewrite:
 
     def test_regex_mode_supports_backreferences(self, m):
         m.store_memory(skip_dedup=True, project="p", content="F: year 2023 event")
+        token = m.bulk_rewrite(r"\b20(\d{2})\b", r"19\1",
+                               use_regex=True, dry_run=True)["confirm_token"]
         result = m.bulk_rewrite(r"\b20(\d{2})\b", r"19\1",
-                                use_regex=True, dry_run=False)
+                                use_regex=True, dry_run=False, confirm_token=token)
         assert result["affected"] == 1
         row = m.store._get_conn().execute(
             "SELECT content FROM memories WHERE content LIKE '%1923%'"

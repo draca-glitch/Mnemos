@@ -13,12 +13,18 @@ The actual data persistence is delegated to a MnemosStore implementation,
 making Mnemos backend-agnostic.
 """
 
+import hashlib
+import json
 import math
 import os
 import re
+import secrets
 import sqlite3
+import subprocess
+import sys
 import threading
-from contextlib import contextmanager
+import time
+from collections import OrderedDict
 from datetime import datetime
 from typing import Optional
 
@@ -36,42 +42,82 @@ from .constants import (
     DEFAULT_NAMESPACE, DEFAULT_ENABLE_RERANK, DEFAULT_RETRIEVAL_LOG,
     DEFAULT_CONTRADICT_MODE, DEDUP_CONFIRM_DEFAULT,
     NLI_CONTRA_THRESHOLD, NLI_DEDUP_THRESHOLD, NLI_DEDUP_MAX_CANDIDATES,
-    VALID_TYPES, VALID_LAYERS, CML_MODE, self_namespace,
+    VALID_TYPES, VALID_LAYERS, VALID_STATUSES, CML_MODE, self_namespace,
+    SELF_VIEWS_MAX, BULK_REWRITE_MAX_AFFECTED, BULK_REWRITE_TOKEN_TTL,
+    BULK_REWRITE_TIMEOUT, SEARCH_LIMIT_MAX, _env_int, SNIPPET_CHARS_MIN, SNIPPET_CHARS_MAX,
 )
 
 
 CML_TYPE_PREFIXES = ("D:", "C:", "F:", "L:", "P:", "W:", "R:")
 
 
-@contextmanager
-def _regex_time_limit():
-    """SIGALRM-based bound on caller-supplied regex scans.
+_REGEX_CHILD = r"""
+import json, re, sys
+req = json.load(sys.stdin)
+try:
+    rx = re.compile(req["pattern"])
+    matched, changes = [], []
+    for mid, content in req["rows"]:
+        content = content or ""
+        if rx.search(content):
+            matched.append(mid)
+            new = rx.sub(req["replacement"], content)
+            if new != content:
+                changes.append([mid, new])
+    json.dump({"matched": matched, "changes": changes}, sys.stdout)
+except Exception as e:
+    json.dump({"error": "invalid regex: %s" % e}, sys.stdout)
+"""
 
-    Python's re has no timeout, so a catastrophic-backtracking pattern from
-    the MCP-exposed bulk_rewrite would hang the single-threaded server loop
-    forever, dry_run included. Unix main-thread only; degrades to a no-op
-    elsewhere (signal.signal outside the main thread raises ValueError).
-    Override seconds via MNEMOS_BULK_REWRITE_TIMEOUT, 0 disables."""
+
+def _regex_rewrite(pattern, replacement, rows, timeout):
+    """Run a caller-supplied regex over rows in a child process.
+
+    Python's re has no timeout and a signal-based bound only works on the
+    main thread, while the shared HTTP server dispatches on worker threads.
+    A child process can be killed from any thread. Returns
+    {"matched": [ids], "changes": [[id, new_content]]} or {"error": ...};
+    raises TimeoutError when the scan exceeds `timeout` seconds."""
+    payload = json.dumps({"pattern": pattern, "replacement": replacement,
+                          "rows": [[r["id"], r["content"]] for r in rows]})
     try:
-        seconds = int(os.environ.get("MNEMOS_BULK_REWRITE_TIMEOUT", "30") or 0)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _REGEX_CHILD],
+            input=payload.encode("ascii"), capture_output=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("regex scan timed out") from None
+    try:
+        return json.loads(proc.stdout)
     except ValueError:
-        seconds = 30
-    if (seconds <= 0 or os.name == "nt"
-            or threading.current_thread() is not threading.main_thread()):
-        yield
-        return
-    import signal
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1:]
+        return {"error": "regex scan failed: " + (tail[0] if tail else f"exit {proc.returncode}")}
 
-    def _raise(signum, frame):
-        raise TimeoutError("regex scan timed out")
 
-    old = signal.signal(signal.SIGALRM, _raise)
-    signal.alarm(seconds)
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
+_ISO_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?$")
+
+
+def _check_iso(value, field):
+    """None/"" -> None; an ISO date or date-time string -> itself; else ValueError."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and _ISO_VALUE_RE.match(value.strip()):
+        try:
+            datetime.fromisoformat(value.strip())
+            return value.strip()
+        except ValueError:
+            pass
+    raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD) or null, got {value!r}")
+
+
+def _new_op_id():
+    return datetime.now().strftime("%Y%m%d%H%M%S-") + secrets.token_hex(4)
+
+
+def _valid_today(valid_from, valid_until, today):
+    """Same rule as the valid_only search filter."""
+    return ((valid_until is None or valid_until > today)
+            and (valid_from is None or valid_from <= today))
 
 
 def _sigmoid(x):
@@ -149,18 +195,25 @@ class Mnemos:
         self.enable_rerank = enable_rerank
         self.enable_contradiction_detection = enable_contradiction_detection
         self.enable_retrieval_log = enable_retrieval_log
-        self._self_views: dict = {}
+        self._self_views: "OrderedDict[str, Mnemos]" = OrderedDict()
+        self._views_lock = threading.Lock()
+        self._rewrite_tokens: "OrderedDict[str, dict]" = OrderedDict()
+        self._tokens_lock = threading.Lock()
 
     def self_view(self, agent: str) -> "Mnemos":
         """The same store seen through an agent's self namespace
         (self:<agent>, v10.42.0): memories the agent keeps about itself,
         separate from the user's. Same settings, same database, one sibling
-        store handle per agent, cached for the life of this instance."""
+        store handle per agent; the least recently used handles beyond
+        MNEMOS_SELF_VIEWS_MAX are closed."""
         ns = self_namespace(agent)
         if ns == self.namespace:
             return self
-        view = self._self_views.get(ns)
-        if view is None:
+        with self._views_lock:
+            view = self._self_views.get(ns)
+            if view is not None:
+                self._self_views.move_to_end(ns)
+                return view
             view = Mnemos(
                 store=self.store.for_namespace(ns),
                 namespace=ns,
@@ -169,6 +222,9 @@ class Mnemos:
                 enable_retrieval_log=self.enable_retrieval_log,
             )
             self._self_views[ns] = view
+            while len(self._self_views) > SELF_VIEWS_MAX:
+                _, old = self._self_views.popitem(last=False)
+                old.close()
         return view
 
     # --- Store ---
@@ -238,6 +294,11 @@ class Mnemos:
         """Store a new memory with full pipeline: dedup → embed → store → contradiction check."""
         if not project or not content:
             return {"error": "project and content are required"}
+        try:
+            valid_from = _check_iso(valid_from, "valid_from")
+            valid_until = _check_iso(valid_until, "valid_until")
+        except ValueError as e:
+            return {"error": str(e)}
         # Strip NUL bytes from content and tags. SQLite tolerates them fine
         # but downstream consumers (jq, shell scripts, some strict JSON
         # parsers) truncate or reject at NUL. Silent data loss in recipients
@@ -369,7 +430,10 @@ class Mnemos:
         # Dated-series evolution (v10.43.0): a newer entry of the same
         # dated series supersedes the older one for default search.
         if cached_embedding:
-            evolved = self._detect_series_evolution(mid, content, project, cached_embedding)
+            evolved = self._detect_series_evolution(
+                mid, content, project, cached_embedding,
+                subcategory=subcategory, valid_from=valid_from,
+                valid_until=valid_until)
             if evolved:
                 result["evolved"] = evolved
                 ids = ", ".join(f"#{e['id']}" for e in evolved)
@@ -554,7 +618,9 @@ class Mnemos:
             self.enable_contradiction_detection = prev_contra
         return summary
 
-    def _detect_series_evolution(self, new_id, content, project, embedding):
+    def _detect_series_evolution(self, new_id, content, project, embedding,
+                                 subcategory=None, valid_from=None,
+                                 valid_until=None):
         """Expire the older members of a dated series the new memory extends.
 
         Seven months of retrieval data on the Epsilon store showed newer
@@ -564,8 +630,10 @@ class Mnemos:
         contradict an earlier one. Nyx phase 4 only judges pairs its
         contradiction finder flags, so nothing recorded the succession.
 
-        Gate: same project and namespace, same CML type, same series key,
-        the new date strictly later, and a vector distance under
+        Gate: the new memory is itself valid today (an entry stored expired
+        or not yet valid never expires another), same project, subcategory
+        and namespace, same CML type, same series key, the new date strictly
+        later, and a vector distance under
         SERIES_EVOLVES_MAX_DISTANCE so a stranger that happens to share a
         key is left alone. Vector distance alone cannot do this job:
         consecutive sweeps measure 0.37 to 0.43 apart on e5-large, the same
@@ -577,6 +645,9 @@ class Mnemos:
         """
         key = _series_key(content)
         if key is None:
+            return []
+        today = datetime.now().strftime("%Y-%m-%d")
+        if not _valid_today(valid_from, valid_until, today):
             return []
         cml_type, series, new_date = key
         try:
@@ -590,10 +661,10 @@ class Mnemos:
         if not near:
             return []
         memories = self.store.get_memories_by_ids(list(near))
-        today = datetime.now().strftime("%Y-%m-%d")
+        op_id = _new_op_id()
         evolved = []
         for mid, mem in memories.items():
-            if mem.project != project:
+            if mem.project != project or (mem.subcategory or None) != (subcategory or None):
                 continue
             old_key = _series_key(mem.content or "")
             if old_key is None or old_key[0] != cml_type or old_key[1] != series:
@@ -609,8 +680,9 @@ class Mnemos:
                 entry["valid_until"] = None
                 entry["guard"] = "verified or importance>=9: link only"
             else:
-                self.store.update_memory(mid, {"valid_until": today})
+                self._store_update(mid, {"valid_until": today}, op_id, "series-evolves")
                 entry["valid_until"] = today
+                entry["op_id"] = op_id
             evolved.append(entry)
         return evolved
 
@@ -1035,7 +1107,13 @@ class Mnemos:
         """
         if not query:
             return {"error": "query is required"}
-        limit = min(limit, 50)
+        try:
+            limit = max(1, min(int(limit), SEARCH_LIMIT_MAX))
+            if snippet_chars:
+                snippet_chars = max(SNIPPET_CHARS_MIN,
+                                    min(int(snippet_chars), SNIPPET_CHARS_MAX))
+        except (TypeError, ValueError):
+            return {"error": "limit and snippet_chars must be integers"}
 
         if not search_mode:
             count = self.store.count_active()
@@ -1372,11 +1450,50 @@ class Mnemos:
         """Recall@k and MRR of real searches, from the retrieval log."""
         return self.store.retrieval_report(days=days)
 
+    # Columns update() writes. Anything else is refused, so the response
+    # never claims a field that was silently dropped.
+    UPDATE_FIELDS = frozenset(SQLiteStore._UPDATABLE_COLUMNS)
+
+    @staticmethod
+    def _validate_update(fields):
+        """Normalize/validate update fields in place; returns an error or None."""
+        unknown = sorted(set(fields) - Mnemos.UPDATE_FIELDS)
+        if unknown:
+            return f"unknown or read-only fields: {unknown}"
+        if "status" in fields and fields["status"] not in VALID_STATUSES:
+            return f"status must be one of {sorted(VALID_STATUSES)}"
+        if "type" in fields and fields["type"] not in VALID_TYPES:
+            return f"type must be one of {sorted(VALID_TYPES)}"
+        if "layer" in fields and fields["layer"] not in VALID_LAYERS:
+            return f"layer must be one of {sorted(VALID_LAYERS)}"
+        if "importance" in fields:
+            try:
+                fields["importance"] = max(1, min(10, int(fields["importance"])))
+            except (TypeError, ValueError):
+                return "importance must be an integer 1-10"
+        try:
+            for key in ("valid_from", "valid_until"):
+                if key in fields:
+                    fields[key] = _check_iso(fields[key], key)
+        except ValueError as e:
+            return str(e)
+        return None
+
+    def _store_update(self, mid, fields, op_id, operation, embedding=None, text_hash=None):
+        if getattr(self.store, "supports_history", False):
+            return self.store.update_memory(mid, fields, embedding=embedding,
+                                            text_hash=text_hash,
+                                            history=(op_id, operation))
+        return self.store.update_memory(mid, fields, embedding=embedding, text_hash=text_hash)
+
     def update(self, mid: int, **fields) -> dict:
         # Reading is access, not evidence that a fact remains true. A content
         # correction or a verified flag from the caller is: they looked at it.
         # Mechanical edits pass confirmed=False.
         confirmed = fields.pop("confirmed", None)
+        error = self._validate_update(fields)
+        if error:
+            return {"error": error}
         if confirmed is None:
             confirmed = "content" in fields or bool(fields.get("verified"))
         if confirmed:
@@ -1410,10 +1527,14 @@ class Mnemos:
                 embedding = embeddings[0]
                 thash = embed_text_hash(text)
 
-        ok = self.store.update_memory(mid, fields, embedding=embedding, text_hash=thash)
+        op_id = _new_op_id()
+        ok = self._store_update(mid, fields, op_id, "update",
+                                embedding=embedding, text_hash=thash)
         if not ok:
             return {"error": f"Memory #{mid} not found"}
-        result = {"id": mid, "status": "updated", "fields": list(fields.keys())}
+        result = {"id": mid, "status": "updated", "fields": sorted(fields)}
+        if getattr(self.store, "supports_history", False):
+            result["op_id"] = op_id
         if needs_embed:
             # A failed re-embed leaves the OLD vector in place; the caller
             # must be able to see that, and the stale text_hash makes it
@@ -1531,112 +1652,220 @@ class Mnemos:
                      dry_run: bool = True,
                      max_affected: int = 50,
                      use_regex: bool = False,
-                     preview_chars: int = 120) -> dict:
-        """Find-and-replace across memories with preview-commit flow.
+                     preview_chars: int = 120,
+                     confirm_token: Optional[str] = None,
+                     allow_blank: bool = False) -> dict:
+        """Find-and-replace across memories with a preview-then-commit flow.
 
         Safety invariants:
-          - dry_run=True by default: returns preview without writing
-          - max_affected cap: aborts before any write if exceeded
-          - namespace-scoped: only matches memories in self.namespace
-          - active-only: archived memories excluded
-          - re-embeds every modified memory (content changed → embedding
-            must too, else vector search drifts from truth)
+          - a write needs the confirm_token returned by a dry run of the SAME
+            arguments; the token is single-use, expires after
+            MNEMOS_BULK_REWRITE_TOKEN_TTL seconds (default 600) and is bound
+            to the namespace, the arguments and the exact rows previewed
+          - max_affected is clamped to 1..500; above it nothing is written
+          - a result that blanks a whole memory is refused unless allow_blank
+          - the previous content of every row goes to memory_history and the
+            whole rewrite is one transaction; undo(op_id) reverses it
+          - namespace-scoped, active-only, re-embeds every modified memory
+          - a regex runs in a child process bounded by
+            MNEMOS_BULK_REWRITE_TIMEOUT seconds (default 10)
 
-        Returns dict with keys: matched, affected, changes, dry_run,
-        optional error. Each change has {id, before, after, diff_chars}
-        where before/after are snippets around the match site.
+        Returns dict with keys: matched, affected, changes, dry_run, and
+        confirm_token (dry run) or op_id (write), or error. Each change has
+        {id, before, after, diff_chars}: snippets around the match site.
         """
-        if not pattern:
-            return {"error": "pattern is required", "matched": 0,
-                    "affected": 0, "changes": [], "dry_run": dry_run}
-        if not self.store.supports_maintenance:
-            return {"error": "bulk_rewrite only supported on SQLite-based stores",
-                    "matched": 0, "affected": 0, "changes": [],
+        def fail(msg):
+            return {"error": msg, "matched": 0, "affected": 0, "changes": [],
                     "dry_run": dry_run}
 
-        import re
-        regex = None
+        if not pattern or not isinstance(pattern, str):
+            return fail("pattern is required")
+        if not isinstance(replacement, str):
+            return fail("replacement must be a string")
+        if not self.store.supports_maintenance:
+            return fail("bulk_rewrite only supported on SQLite-based stores")
+        try:
+            max_affected = max(1, min(int(max_affected), BULK_REWRITE_MAX_AFFECTED))
+            preview_chars = max(40, min(int(preview_chars), 500))
+        except (TypeError, ValueError):
+            return fail("max_affected and preview_chars must be integers")
+
+        from .storage.sqlite_store import like_escape
+        rows = self.store.find_memories_by_content(
+            self.namespace, project=project, tags=tags,
+            content_pattern=None if use_regex else f"%{like_escape(pattern)}%",
+        )
+        old_by_id = {r["id"]: r["content"] or "" for r in rows}
         if use_regex:
             try:
-                regex = re.compile(pattern)
-            except re.error as e:
-                return {"error": f"invalid regex: {e}", "matched": 0,
-                        "affected": 0, "changes": [], "dry_run": dry_run}
+                scan = _regex_rewrite(pattern, replacement, rows, _env_int(
+                    "MNEMOS_BULK_REWRITE_TIMEOUT", BULK_REWRITE_TIMEOUT, 1, 600))
+            except TimeoutError:
+                return fail("regex scan timed out (catastrophic backtracking?); "
+                            "simplify the pattern")
+            if "error" in scan:
+                return fail(scan["error"])
+            matched = len(scan["matched"])
+            new_by_id = {mid: new for mid, new in scan["changes"]}
+        else:
+            hits = [mid for mid, c in old_by_id.items() if pattern in c]
+            matched = len(hits)
+            new_by_id = {mid: old_by_id[mid].replace(pattern, replacement) for mid in hits}
+            new_by_id = {mid: c for mid, c in new_by_id.items() if c != old_by_id[mid]}
 
+        ids = sorted(new_by_id)
+        blanked = [mid for mid in ids if not new_by_id[mid].strip()]
+        if blanked and not allow_blank:
+            return {**fail(f"the rewrite would leave {len(blanked)} memories empty "
+                           f"(ids {blanked[:20]}); pass allow_blank=true if that is "
+                           "really intended"), "matched": matched}
+        if len(ids) > max_affected:
+            return {**fail(f"Would modify {len(ids)} memories, exceeds "
+                           f"max_affected={max_affected} (hard maximum "
+                           f"{BULK_REWRITE_MAX_AFFECTED}). Tighten filters or "
+                           "raise max_affected explicitly."), "matched": matched}
+
+        changes = [{
+            "id": mid,
+            "before": self._match_snippet(old_by_id[mid], "" if use_regex else pattern,
+                                          preview_chars),
+            "after": self._match_snippet(new_by_id[mid], replacement, preview_chars),
+            "diff_chars": len(new_by_id[mid]) - len(old_by_id[mid]),
+        } for mid in ids]
+        binding = hashlib.sha256(json.dumps(
+            [self.namespace, pattern, replacement, project or None, tags or None,
+             bool(use_regex), bool(allow_blank)]).encode()).hexdigest()
+        rows_digest = hashlib.sha256(json.dumps(
+            [[mid, old_by_id[mid]] for mid in ids]).encode()).hexdigest()
+        result = {"matched": matched, "affected": len(ids), "changes": changes,
+                  "dry_run": bool(dry_run)}
+
+        if dry_run:
+            if ids:
+                result["confirm_token"] = self._issue_rewrite_token(binding, rows_digest)
+                result["confirm_expires_in"] = BULK_REWRITE_TOKEN_TTL
+            return result
+
+        grant = self._take_rewrite_token(confirm_token)
+        if grant is None:
+            return fail("a write needs the confirm_token of a dry run of the same "
+                        "arguments made in the last "
+                        f"{BULK_REWRITE_TOKEN_TTL} s; tokens are single-use")
+        if grant["binding"] != binding:
+            return fail("arguments differ from the dry run that issued this token; "
+                        "dry-run again")
+        if grant["rows"] != rows_digest:
+            return fail("the matched memories changed since the dry run; dry-run again")
+        if not ids:
+            result["affected"] = 0
+            return result
+
+        mems = self.store.get_memories_by_ids(ids)
+        texts = [prep_memory_text(mems[mid].project, new_by_id[mid], mems[mid].tags,
+                                  mem_type=mems[mid].type, layer=mems[mid].layer)
+                 for mid in ids]
+        vectors = embed(texts, prefix="passage") or []
+        op_id = _new_op_id()
         try:
-            from contextlib import nullcontext
-            guard = _regex_time_limit() if use_regex else nullcontext()
-            with guard:
-                content_pattern = None if use_regex else f"%{pattern}%"
-                rows = self.store.find_memories_by_content(
-                    self.namespace, project=project, tags=tags,
-                    content_pattern=content_pattern,
-                )
-                if use_regex:
-                    matches = [(r["id"], r["content"]) for r in rows
-                               if regex.search(r["content"] or "")]
-                else:
-                    matches = [(r["id"], r["content"]) for r in rows]
+            written = self.store.apply_memory_changes([{
+                "id": mid,
+                "fields": {"content": new_by_id[mid]},
+                "expect": {"content": old_by_id[mid]},
+                "embedding": vectors[i] if i < len(vectors) and vectors[i] else None,
+                "text_hash": embed_text_hash(texts[i]) if i < len(vectors) else None,
+            } for i, mid in enumerate(ids)], op_id, "bulk_rewrite")
+        except ValueError as e:
+            return fail(f"{e}; nothing was written, dry-run again")
+        result["affected"] = written
+        result["op_id"] = op_id
+        result["undo"] = f"mnemos undo {op_id}"
+        if len(vectors) != len(ids):
+            result["warning"] = ("content changed but re-embedding failed; vectors "
+                                 "are stale until the next embed sync")
+        return result
 
-                # Compute actual changes (filter out no-op rewrites where pattern
-                # matched but replacement was identical, e.g. idempotent rerun)
-                changes = []
-                for mid, content in matches:
-                    if use_regex:
-                        new_content = regex.sub(replacement, content or "")
-                    else:
-                        new_content = (content or "").replace(pattern, replacement)
-                    if new_content == content:
-                        continue
-                    changes.append({
-                        "id": mid,
-                        "_new_content": new_content,
-                        "before": self._match_snippet(
-                            content or "", pattern if not use_regex else "",
-                            preview_chars,
-                        ),
-                        "after": self._match_snippet(
-                            new_content, replacement, preview_chars,
-                        ),
-                        "diff_chars": len(new_content) - len(content or ""),
-                    })
-        except TimeoutError:
-            return {"error": ("regex scan timed out (catastrophic "
-                              "backtracking?); simplify the pattern"),
-                    "matched": 0, "affected": 0, "changes": [],
-                    "dry_run": dry_run}
+    def _issue_rewrite_token(self, binding, rows_digest):
+        token = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._tokens_lock:
+            for key in [k for k, v in self._rewrite_tokens.items() if v["expires"] < now]:
+                del self._rewrite_tokens[key]
+            self._rewrite_tokens[token] = {"binding": binding, "rows": rows_digest,
+                                           "expires": now + BULK_REWRITE_TOKEN_TTL}
+            while len(self._rewrite_tokens) > 64:
+                self._rewrite_tokens.popitem(last=False)
+        return token
 
-        if len(changes) > max_affected:
-            return {
-                "error": (
-                    f"Would modify {len(changes)} memories, exceeds "
-                    f"max_affected={max_affected}. Tighten filters or "
-                    f"raise max_affected explicitly."
-                ),
-                "matched": len(matches),
-                "affected": 0,
-                "changes": [],
-                "dry_run": dry_run,
-            }
+    def _take_rewrite_token(self, token):
+        if not isinstance(token, str) or not token:
+            return None
+        with self._tokens_lock:
+            grant = self._rewrite_tokens.pop(token, None)
+        if grant is None or grant["expires"] < time.monotonic():
+            return None
+        return grant
 
-        affected = 0
-        if not dry_run:
-            for change in changes:
-                ok = self.update(change["id"], content=change["_new_content"],
-                                 confirmed=False)
-                if isinstance(ok, dict) and ok.get("status") == "updated":
-                    affected += 1
+    # --- History / undo (v10.45.0) ---
 
-        # Strip internal field before returning
-        for change in changes:
-            change.pop("_new_content", None)
+    def history(self, op_id: Optional[str] = None, memory_id: Optional[int] = None,
+                limit: int = 200) -> list:
+        """Recorded previous values, newest first, in this namespace."""
+        if not getattr(self.store, "supports_history", False):
+            return []
+        return self.store.get_history(op_id=op_id, memory_id=memory_id, limit=limit)
 
-        return {
-            "matched": len(matches),
-            "affected": affected if not dry_run else len(changes),
-            "changes": changes,
-            "dry_run": dry_run,
-        }
+    def undo(self, op_id: str, force: bool = False) -> dict:
+        """Restore the values an operation (update, bulk_rewrite,
+        series-evolves, or an earlier undo) overwrote, in one transaction.
+
+        Refused when a touched field no longer holds the value the operation
+        wrote, i.e. something changed it since, unless force=True. The undo
+        is itself recorded and can be undone with the op_id it returns."""
+        if not getattr(self.store, "supports_history", False):
+            return {"error": "this store keeps no history"}
+        rows = self.store.get_history(op_id=op_id, limit=1000000)
+        if not rows:
+            return {"error": f"no history for operation {op_id!r} in namespace {self.namespace!r}"}
+        per = {}
+        for r in reversed(rows):
+            fields = per.setdefault(r["memory_id"], {})
+            if r["field"] in fields:
+                fields[r["field"]] = (fields[r["field"]][0], r["new_value"])
+            else:
+                fields[r["field"]] = (r["old_value"], r["new_value"])
+        mems = self.store.get_memories_by_ids(list(per))
+        missing = sorted(set(per) - set(mems))
+        if missing:
+            return {"error": f"memories {missing} no longer exist in this namespace"}
+        changes, texts = [], []
+        for mid, fields in per.items():
+            restore = {f: old for f, (old, _new) in fields.items()}
+            change = {"id": mid, "fields": restore}
+            if not force:
+                change["expect"] = {f: new for f, (_old, new) in fields.items()}
+            if any(f in restore for f in ("project", "content", "tags", "type", "layer")):
+                merged = {**mems[mid].to_dict(), **restore}
+                texts.append((len(changes), prep_memory_text(
+                    merged.get("project", ""), merged.get("content", ""),
+                    merged.get("tags", ""), mem_type=merged.get("type", ""),
+                    layer=merged.get("layer", ""))))
+            changes.append(change)
+        vectors = embed([t for _, t in texts], prefix="passage") if texts else []
+        for (i, text), vec in zip(texts, vectors):
+            if vec:
+                changes[i]["embedding"] = vec
+                changes[i]["text_hash"] = embed_text_hash(text)
+        new_op = _new_op_id()
+        try:
+            written = self.store.apply_memory_changes(changes, new_op, f"undo:{op_id}")
+        except ValueError as e:
+            return {"error": f"{e}; nothing was restored (force=True overrides)"}
+        result = {"undone": op_id, "op_id": new_op, "memories": written,
+                  "ids": sorted(per)}
+        if texts and len(vectors) != len(texts):
+            result["warning"] = ("content restored but re-embedding failed; vectors "
+                                 "are stale until the next embed sync")
+        return result
 
     def list_tags(self, project=None, min_count=1, order_by="count",
                   limit=500) -> list:

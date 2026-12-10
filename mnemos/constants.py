@@ -277,6 +277,7 @@ DEFAULT_PROJECTS = {
 }
 VALID_TYPES = {"fact", "decision", "learning", "preference", "todo"}
 VALID_LAYERS = {"episodic", "semantic"}
+VALID_STATUSES = frozenset({"active", "archived"})
 
 # --- Consolidation ---
 SKIP_IMPORTANCE = 9  # skip memories with importance >= this from consolidation
@@ -456,6 +457,54 @@ def self_namespace(agent: str) -> str:
     if not slug:
         raise ValueError("agent name is empty after sanitising")
     return SELF_NAMESPACE_PREFIX + slug
+
+
+def _env_int(name, default, lo, hi):
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return max(lo, min(value, hi))
+
+
+# Optional shared secrets for self namespaces on the shared HTTP server, as
+# "agent=token,agent2=token2". When set, a self call must carry its agent's
+# token in the X-Mnemos-Self-Token header. Unset, the agent name is a naming
+# convention that any local client can claim.
+def parse_self_tokens(raw):
+    tokens = {}
+    for part in re.split(r"[,\s]+", raw or ""):
+        name, sep, token = part.partition("=")
+        if sep and agent_slug(name) and token.strip():
+            tokens[agent_slug(name)] = token.strip()
+    return tokens
+
+
+SELF_TOKENS = parse_self_tokens(os.environ.get("MNEMOS_SELF_TOKENS"))
+SELF_TOKEN_HEADER = "X-Mnemos-Self-Token"
+SELF_VIEWS_MAX = _env_int("MNEMOS_SELF_VIEWS_MAX", 32, 1, 4096)
+SESSIONS_MAX = _env_int("MNEMOS_SESSIONS_MAX", 1024, 16, 1000000)
+
+# --- Bulk rewrite safety ---
+BULK_REWRITE_MAX_AFFECTED = 500
+BULK_REWRITE_TOKEN_TTL = _env_int("MNEMOS_BULK_REWRITE_TOKEN_TTL", 600, 10, 86400)
+BULK_REWRITE_TIMEOUT = 10  # seconds; MNEMOS_BULK_REWRITE_TIMEOUT, read per call
+
+# --- Search input bounds ---
+SEARCH_LIMIT_MAX = 50
+SNIPPET_CHARS_MIN = 50
+SNIPPET_CHARS_MAX = 2000
+
+# --- Retrieval-log retention in days, pruned by Nyx phase 6 (never by search) ---
+RETRIEVAL_LOG_RETENTION_DAYS = _env_int("MNEMOS_RETRIEVAL_LOG_DAYS", 365, 1, 36500)
+
+# --- Shared HTTP server ---
+HTTP_MAX_BODY = _env_int("MNEMOS_HTTP_MAX_BODY", 4 * 1024 * 1024, 1024, 1024 ** 3)
+HTTP_TIMEOUT = _env_int("MNEMOS_HTTP_TIMEOUT", 60, 1, 3600)
+HTTP_PATHS = frozenset({"/", "/mcp"})
+HTTP_ALLOWED_ORIGINS = frozenset(
+    o.strip() for o in os.environ.get("MNEMOS_HTTP_ALLOWED_ORIGINS", "").split(",")
+    if o.strip())
 
 # --- CML mode ---
 # "on"  (default): MCP tool description teaches CML, Nyx cycle cemelifies on

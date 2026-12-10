@@ -76,16 +76,27 @@ memory_store(project, content, tags?, importance?, type?, subcategory?,
 memory_search(query, project?, subcategory?, type?, layer?,
               valid_only?, search_mode?, limit?)
 memory_get(id)
-memory_update(id, [any field])
+memory_update(id, [content, project, tags, importance, status, type, layer,
+                   subcategory, valid_from, valid_until, verified, confirmed,
+                   consolidation_lock])
 ```
 
 Maintenance (two, used rarely):
 
 ```python
 memory_bulk_rewrite(pattern, replacement, use_regex?, project?, tags?,
-                    dry_run?, max_affected?)
+                    dry_run?, max_affected?, confirm_token?, allow_blank?)
 memory_list_tags(project?, limit?, min_count?)
 ```
+
+`memory_bulk_rewrite` is a two-call operation: a dry run (the default) returns
+the preview and a `confirm_token`; the write repeats the same arguments with
+`dry_run=false` and that token, which is single-use, expires after ten minutes
+and is refused when the arguments or the matched memories changed in between.
+At most 500 memories per rewrite; a result that would empty a memory needs
+`allow_blank=true`. `memory_update` and `memory_bulk_rewrite` keep the previous
+values in a history table and return an `op_id`; `mnemos undo <op_id>` puts
+them back (`mnemos history` lists operations).
 
 That is the entire surface: CRUD-plus-search on the hot path, pattern rewrite and schema introspection on the maintenance path. Hierarchy is metadata (project / subcategory columns), not architecture. Filters, validity windows, and search modes are parameters on `memory_search`, not new tools. Why this matters in [docs/philosophy.md](docs/philosophy.md#why-4-hot-path-tools-and-not-45).
 
@@ -105,15 +116,29 @@ memory_store(project="self", content="L:over-structures when unsure; tables as a
 memory_search(query="hedging", self=True)
 ```
 
-Every hot-path tool and `memory_list_tags` take `self: true`; `memory_bulk_rewrite`
-does not. The agent is the name the client declared in `initialize`
-(`clientInfo.name`), so several harnesses on one shared HTTP server each get
-their own namespace; a client that never initialises against the running
-process is named by its `User-Agent` product (`claude-code/2.1.292 (cli)` ->
-`self:claude-code`); `MNEMOS_AGENT` names the CLI (`mnemos --self briefing`)
-and is the last fallback. Off by default: the
-flag is not advertised, a call that passes it anyway is refused, and turning
-the feature off later hides the namespace without deleting a row.
+Every hot-path tool and `memory_list_tags` take `self: true` (a JSON boolean;
+anything else is an error); `memory_bulk_rewrite` refuses it. Who the agent is
+follows one rule. Over stdio it is the `clientInfo.name` declared in
+`initialize`, else `MNEMOS_AGENT`, which also names the CLI
+(`mnemos --self briefing`). On the shared HTTP server the name is fixed when a
+session initializes (`clientInfo.name`, else the `User-Agent` product token
+sent with `initialize`) and later requests of that session cannot change it; a
+request without `Mcp-Session-Id` is named by its `User-Agent` product token
+(`claude-code/2.1.292 (cli)` -> `self:claude-code`); a request carrying a
+session id the server does not know (expired, or issued before a restart) has
+no identity and its self calls are refused until the client initializes again.
+Off by default: the flag is not advertised, a call that passes it anyway is
+refused, and turning the feature off later hides the namespace without
+deleting a row.
+
+**This is a naming convention, not isolation.** Any client that can reach the
+server can declare any name and read or write that agent's self namespace,
+the user's store included. A deployment that wants self namespaces to hold can
+set `MNEMOS_SELF_TOKENS="claude-code=<secret>,codex=<secret2>"`: the HTTP
+server then accepts a self call only with that agent's secret in the
+`X-Mnemos-Self-Token` header (and the secret must belong to the session's
+agent). Anyone who can open the database file directly is not stopped by any
+of this.
 
 A session-start briefing of the self namespace is one CLI call:
 
@@ -165,7 +190,7 @@ MNEMOS_SELF=1 MNEMOS_AGENT=claude-code mnemos --self briefing --budget 900
 
 Search asks "what is relevant?" (lexical + semantic + topicality). The store decision asks "is this the same claim, or the opposite claim?", which is an entailment question, so it runs on NLI models rather than the reranker. English content routes to an English checkpoint, everything else to a multilingual one.
 
-On the default SQLite backend, everything (content, FTS index, vectors at the configured width (384-dim default tier, 1024-dim multilingual), memory links, Nyx consolidation history) lives in one SQLite file and every write is a single atomic transaction. Full layered architecture, data model schema, retrieval pipeline mechanics, and storage-backend tradeoffs in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Feature reference (hybrid pipeline, model rationale, temporal decay, Nyx phases, contradiction detection, auto-widen, dedup, forgetting) in [docs/features.md](docs/features.md).
+On the default SQLite backend, everything (content, FTS index, vectors at the configured width (384-dim default tier, 1024-dim multilingual), memory links, Nyx consolidation history) lives in one SQLite file. Each memory write commits its content, FTS row and vector in one transaction, and a bulk rewrite or an undo commits all of its rows in one transaction; the links and series expiry that a new memory triggers are written in their own transactions right after it. Full layered architecture, data model schema, retrieval pipeline mechanics, and storage-backend tradeoffs in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Feature reference (hybrid pipeline, model rationale, temporal decay, Nyx phases, contradiction detection, auto-widen, dedup, forgetting) in [docs/features.md](docs/features.md).
 
 ## Deployment profiles
 
@@ -208,8 +233,13 @@ export MNEMOS_LLM_API_KEY=sk-...
 export MNEMOS_LLM_MODEL=gpt-4o-mini  # or claude-haiku, etc.
 export MNEMOS_CONTRADICT_MODE=llm
 export MNEMOS_RETRIEVAL_LOG=1        # optional: real-query analytics
+export MNEMOS_RETRIEVAL_LOG_DAYS=365 # retention, pruned by the Nyx bookkeeping phase
 export MNEMOS_TOOL_USAGE_LOG=1       # optional: MCP call diagnostics
 ```
+
+The retrieval log stores every query verbatim with the namespace it ran in;
+`mnemos retrieval-report` reads only the current namespace, and Nyx phase 6
+deletes rows older than `MNEMOS_RETRIEVAL_LOG_DAYS` (default 365).
 
 - **Models loaded**: embedder + reranker + LLM API (no local LLM weights)
 - **Search**: full hybrid pipeline (unchanged from standard profile)

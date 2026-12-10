@@ -150,11 +150,36 @@ def move_embedding_to_archive_conn(conn, mid, source_key="memory"):
     return True
 
 
+def like_escape(text):
+    """Escape LIKE wildcards so caller text matches literally (ESCAPE '\\')."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _create_private(path):
+    """Create a new database file 0600 before SQLite opens it; SQLite gives
+    its -wal and -shm files the mode of the main file."""
+    if path == ":memory:" or path.startswith("file:") or os.path.exists(path):
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+    except FileExistsError:
+        pass
+
+
 def _ensure_vec_db(path, dims=FASTEMBED_DIMS):
     """Open a SQLite connection with the sqlite-vec extension loaded."""
     import sqlite_vec
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    _create_private(path)
     conn = sqlite3.connect(path)
+    conn.execute("PRAGMA busy_timeout=5000")
+    # The server, the CLI and the Nyx run are separate processes on one file;
+    # readers must not block the writer. A no-op on a file already in WAL.
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS embed_vec USING vec0(embedding float[{dims}])")
@@ -422,7 +447,8 @@ class SQLiteStore(MnemosStore):
         conn.commit()  # VACUUM requires no open transaction
         tmp = dest_path + ".tmp"
         if os.path.exists(tmp):
-            os.remove(tmp)  # VACUUM INTO refuses to write an existing file
+            os.remove(tmp)  # VACUUM INTO refuses to write a non-empty file
+        _create_private(tmp)
         try:
             conn.execute("VACUUM INTO ?", (tmp,))
         except Exception:
@@ -621,6 +647,37 @@ class SQLiteStore(MnemosStore):
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_retrieval_memory ON retrieval_log(memory_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_retrieval_useful ON retrieval_log(useful)")
+        # v10.45.0: rows carry the namespace of the search. Older rows get the
+        # namespace of the memory they returned, which is the same thing:
+        # every search is scoped to one namespace.
+        rl_cols = {r[1] for r in conn.execute("PRAGMA table_info(retrieval_log)").fetchall()}
+        if "namespace" not in rl_cols:
+            try:
+                conn.execute("ALTER TABLE retrieval_log ADD COLUMN namespace TEXT DEFAULT NULL")
+                conn.execute(
+                    "UPDATE retrieval_log SET namespace = "
+                    "(SELECT m.namespace FROM memories m WHERE m.id = retrieval_log.memory_id) "
+                    "WHERE namespace IS NULL")
+            except sqlite3.OperationalError:
+                pass  # another process added it first
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_retrieval_retrieved_at ON retrieval_log(retrieved_at)")
+        # Previous values of every field a tool call or a bulk rewrite
+        # changed, keyed by operation, so one operation can be undone.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS memory_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                op_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                memory_id INTEGER NOT NULL,
+                field TEXT NOT NULL,
+                old_value,
+                new_value,
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_history_op ON memory_history(namespace, op_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_history_memory ON memory_history(memory_id)")
         # Tool-usage log (opt-in; populated when MNEMOS_TOOL_USAGE_LOG=1).
         # Only tool name + timestamp - no content, no query text, no IDs.
         conn.execute("""
@@ -778,8 +835,12 @@ class SQLiteStore(MnemosStore):
         "last_confirmed", "last_accessed", "access_count",
     })
 
+    supports_history = True
+
     def update_memory(self, mid: int, fields: dict, embedding: Optional[list] = None,
-                      text_hash: Optional[str] = None) -> bool:
+                      text_hash: Optional[str] = None, history=None) -> bool:
+        """history=(op_id, operation) records the previous value of every
+        changed field in memory_history, in the same transaction."""
         conn = self._get_conn()
         # Filter to known columns so an unexpected key cannot inject SQL
         safe_fields = {k: v for k, v in (fields or {}).items() if k in self._UPDATABLE_COLUMNS}
@@ -791,12 +852,15 @@ class SQLiteStore(MnemosStore):
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         try:
-            if not conn.execute(
-                "SELECT 1 FROM memories WHERE id = ? AND namespace = ?",
+            current = conn.execute(
+                "SELECT * FROM memories WHERE id = ? AND namespace = ?",
                 (mid, self.namespace),
-            ).fetchone():
+            ).fetchone()
+            if not current:
                 conn.rollback()
                 return False
+            if history and safe_fields:
+                self._record_history(conn, history[0], history[1], current, safe_fields)
             rowcount = 0
             if safe_fields:
                 set_clause = ", ".join(f"{k} = ?" for k in safe_fields.keys())
@@ -821,6 +885,75 @@ class SQLiteStore(MnemosStore):
             conn.rollback()
             raise
         return rowcount > 0
+
+    def _record_history(self, conn, op_id, operation, current, fields):
+        rows = [
+            (op_id, operation, self.namespace, current["id"], k, current[k], v)
+            for k, v in fields.items() if current[k] != v
+        ]
+        if rows:
+            conn.executemany(
+                "INSERT INTO memory_history "
+                "(op_id, operation, namespace, memory_id, field, old_value, new_value) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+
+    def apply_memory_changes(self, changes, op_id, operation) -> int:
+        """Write several memories in ONE transaction, history first.
+
+        Each change is a dict: id, fields, optional embedding/text_hash, and
+        optional `expect` (field -> value the row must still hold). A missing
+        row or a failed expectation rolls back every change and raises
+        ValueError. Returns the number of rows written.
+        """
+        conn = self._get_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            written = 0
+            for change in changes:
+                mid = change["id"]
+                fields = {k: v for k, v in change["fields"].items()
+                          if k in self._UPDATABLE_COLUMNS}
+                current = conn.execute(
+                    "SELECT * FROM memories WHERE id = ? AND namespace = ?",
+                    (mid, self.namespace),
+                ).fetchone()
+                if not current:
+                    raise ValueError(f"memory #{mid} no longer exists in this namespace")
+                for k, v in (change.get("expect") or {}).items():
+                    if current[k] != v:
+                        raise ValueError(f"memory #{mid} changed since it was read ({k})")
+                self._record_history(conn, op_id, operation, current, fields)
+                set_clause = ", ".join(f"{k} = ?" for k in fields)
+                conn.execute(
+                    f"UPDATE memories SET {set_clause}, updated_at = datetime('now', 'localtime') "
+                    "WHERE id = ? AND namespace = ?",
+                    list(fields.values()) + [mid, self.namespace],
+                )
+                if change.get("embedding") is not None:
+                    self._store_embedding(mid, change["embedding"],
+                                          text_hash=change.get("text_hash"), commit=False)
+                written += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return written
+
+    def get_history(self, op_id=None, memory_id=None, limit=200) -> list:
+        conn = self._get_conn()
+        where, params = "namespace = ?", [self.namespace]
+        if op_id:
+            where += " AND op_id = ?"
+            params.append(op_id)
+        if memory_id is not None:
+            where += " AND memory_id = ?"
+            params.append(int(memory_id))
+        rows = conn.execute(
+            f"SELECT id, op_id, operation, memory_id, field, old_value, new_value, created_at "
+            f"FROM memory_history WHERE {where} ORDER BY id DESC LIMIT ?",
+            params + [int(limit)],
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def delete_memory(self, mid: int, hard: bool = False) -> bool:
         conn = self._get_conn()
@@ -1298,9 +1431,9 @@ class SQLiteStore(MnemosStore):
         try:
             conn = self._get_conn()
             conn.executemany(
-                "INSERT INTO retrieval_log (memory_id, query, session_id) "
-                "VALUES (?, ?, ?)",
-                [(mid, query, session_id) for mid in memory_ids],
+                "INSERT INTO retrieval_log (memory_id, query, session_id, namespace) "
+                "VALUES (?, ?, ?, ?)",
+                [(mid, query, session_id, self.namespace) for mid in memory_ids],
             )
             conn.commit()
         except Exception:
@@ -1571,8 +1704,8 @@ class SQLiteStore(MnemosStore):
         for query in set(queries):
             cur = conn.execute(
                 "UPDATE retrieval_log SET useful = 0 "
-                "WHERE query = ? AND useful IS NULL AND retrieved_at >= ?",
-                (query, since),
+                "WHERE query = ? AND namespace = ? AND useful IS NULL AND retrieved_at >= ?",
+                (query, self.namespace, since),
             )
             n += cur.rowcount
         conn.commit()
@@ -1588,18 +1721,19 @@ class SQLiteStore(MnemosStore):
             "WITH ev AS ("
             "  SELECT query, retrieved_at, useful, "
             "         ROW_NUMBER() OVER (PARTITION BY query, retrieved_at ORDER BY id) AS rnk "
-            "  FROM retrieval_log WHERE retrieved_at >= ?"
+            "  FROM retrieval_log WHERE retrieved_at >= ? AND namespace = ?"
             ") "
             "SELECT COUNT(*) AS n, "
             "       SUM(useful IS NOT NULL) AS judged, "
             "       MIN(CASE WHEN useful = 1 THEN rnk END) AS first_hit "
             "FROM ev GROUP BY query, retrieved_at",
-            (since,),
+            (since, self.namespace),
         ).fetchall()
         events = len(rows)
         judged = [r for r in rows if r["judged"]]
         hits = [r["first_hit"] for r in rows if r["first_hit"] is not None]
         report = {
+            "namespace": self.namespace,
             "days": days,
             "since": since,
             "events": events,
@@ -1634,10 +1768,10 @@ class SQLiteStore(MnemosStore):
             # search pattern with commas so the LIKE query only matches the
             # intended tag atom. Previous `LIKE '%foo%'` matched tags like
             # 'unnamed' when user asked for 'name' - substring leak.
-            where += " AND (',' || tags || ',') LIKE ?"
-            params.append(f"%,{tags},%")
+            where += " AND (',' || tags || ',') LIKE ? ESCAPE '\\'"
+            params.append(f"%,{like_escape(tags)},%")
         if content_pattern:
-            where += " AND content LIKE ?"
+            where += " AND content LIKE ? ESCAPE '\\'"
             params.append(content_pattern)
         rows = conn.execute(
             f"SELECT id, content FROM memories WHERE {where}", params,

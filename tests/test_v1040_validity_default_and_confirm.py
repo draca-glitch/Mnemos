@@ -146,6 +146,8 @@ def test_mcp_update_accepts_verified_and_confirms(store):
 def test_bulk_rewrite_does_not_confirm(store):
     mid = put(store, "old-term appears here")
     m = agent(store)
-    m.bulk_rewrite(pattern="old-term", replacement="new-term", dry_run=False)
+    token = m.bulk_rewrite(pattern="old-term", replacement="new-term")["confirm_token"]
+    m.bulk_rewrite(pattern="old-term", replacement="new-term", dry_run=False,
+                   confirm_token=token)
     assert "new-term" in store.get_memory(mid, False).content
     assert confirmed_at(store, mid) is None

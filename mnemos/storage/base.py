@@ -382,8 +382,10 @@ class MnemosStore(ABC):
     ) -> list:
         """Find active memories matching content/tags/project filters.
 
-        content_pattern is a raw LIKE pattern (caller provides wildcards),
-        or None for no content filter. Returns list of dicts with keys:
+        content_pattern is a LIKE pattern evaluated with ESCAPE '\\' (the
+        caller provides the wildcards and escapes literal %, _ and \\), or
+        None for no content filter. tags is matched literally as a
+        substring. Returns list of dicts with keys:
         id, content. Default implementation returns an empty list.
         """
         return []
