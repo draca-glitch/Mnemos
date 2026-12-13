@@ -1,4 +1,4 @@
-"""Check the CML transformation cache without calling a model provider."""
+"""Check the CML fidelity caches without calling a model provider."""
 
 import pytest
 
@@ -19,3 +19,23 @@ def test_cemelify_cache_invalidates_when_prompt_changes(tmp_path, monkeypatch, p
 
     assert bench.cemelify(prose) == "F: revised response"
     assert bench.cemelify(prose) == "F: revised response"
+
+
+@pytest.mark.parametrize("change", ["model", "prompt"])
+def test_match_cache_tracks_judge_configuration(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(bench, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("MNEMOS_LLM_MODEL_MERGE", "fixed-compressor")
+    monkeypatch.setenv("MNEMOS_LLM_MODEL", "judge-a")
+    responses = iter(["PRESERVED: port 8080", "DROPPED: port 8080"])
+    monkeypatch.setattr(bench, "llm_chat", lambda *args, **kwargs: next(responses))
+    facts = ["port 8080"]
+    compressed = "F: port 8080"
+
+    assert bench.match_facts(facts, compressed) == (facts, [])
+    assert bench.match_facts(facts, compressed) == (facts, [])
+    if change == "model":
+        monkeypatch.setenv("MNEMOS_LLM_MODEL", "judge-b")
+    else:
+        monkeypatch.setattr(bench, "FACT_MATCH_PROMPT", bench.FACT_MATCH_PROMPT + " Be strict.")
+    assert bench.match_facts(facts, compressed) == ([], facts)
+    assert bench.match_facts(facts, compressed) == ([], facts)
