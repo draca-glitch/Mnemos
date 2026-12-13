@@ -137,7 +137,7 @@ TOOL_DEFINITIONS = [
                 "type": {"type": "string", "enum": list(sorted(VALID_TYPES))},
                 "layer": {"type": "string", "enum": list(sorted(VALID_LAYERS))},
                 "status": {"type": "string", "default": "active"},
-                "valid_only": {"type": "boolean", "default": True, "description": "Only currently valid memories (valid_from <= today < valid_until), including linked expansion. Pass false to retrieve history: expired or not-yet-valid memories."},
+                "valid_only": {"type": "boolean", "default": True, "description": "Only currently valid memories (valid_from <= local time < valid_until), including linked expansion. Pass false to retrieve history: expired or not-yet-valid memories."},
                 "search_mode": {"type": "string", "enum": ["fts", "vec", "hybrid"]},
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50},
                 "expand_merged": {"type": "boolean", "default": False, "description": "Tier-2 recall: enrich consolidated memories with their source originals (filtered to currently valid ones)"},

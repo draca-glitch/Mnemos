@@ -24,6 +24,7 @@ import sqlite3
 import struct
 import time
 from collections import defaultdict
+from datetime import datetime
 
 import numpy as np
 
@@ -1471,8 +1472,8 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
             conn.execute(
                 "UPDATE memories SET valid_until = date('now','localtime'), "
                 "updated_at = datetime('now','localtime') "
-                "WHERE id = ? AND (valid_until IS NULL OR valid_until > date('now','localtime'))",
-                (older_id,),
+                "WHERE id = ? AND (valid_until IS NULL OR replace(valid_until, 'T', ' ') > ?)",
+                (older_id, datetime.now().isoformat(" ", timespec="microseconds")),
             )
             conn.execute(
                 "INSERT OR IGNORE INTO memory_links "

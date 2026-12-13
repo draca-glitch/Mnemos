@@ -241,6 +241,19 @@ def _ensure_vec_db(path, dims=FASTEMBED_DIMS):
     return conn
 
 
+# Both accepted ISO separators sort identically after normalization. A date
+# alone sorts before every time on that day, giving it midnight semantics.
+_VALID_NOW_SQL = (
+    "(m.valid_until IS NULL OR replace(m.valid_until, 'T', ' ') > ?) AND "
+    "(m.valid_from IS NULL OR replace(m.valid_from, 'T', ' ') <= ?)"
+)
+
+
+def _validity_params():
+    now = datetime.now().isoformat(" ", timespec="microseconds")
+    return [now, now]
+
+
 class SQLiteStore(MnemosStore):
     """SQLite + FTS5 + sqlite-vec storage backend."""
 
@@ -1056,8 +1069,8 @@ class SQLiteStore(MnemosStore):
                 where += " AND m.type = ?"
                 params.append(type_filter)
             if valid_only:
-                where += (" AND (m.valid_until IS NULL OR m.valid_until > date('now', 'localtime'))"
-                          " AND (m.valid_from IS NULL OR m.valid_from <= date('now', 'localtime'))")
+                where += " AND " + _VALID_NOW_SQL
+                params.extend(_validity_params())
             params.append(limit)
 
             try:
@@ -1111,12 +1124,8 @@ class SQLiteStore(MnemosStore):
             clauses.append("m.status = ?")
             params.append(status)
         if valid_only:
-            today = datetime.now().date().isoformat()
-            clauses.extend([
-                "(m.valid_until IS NULL OR m.valid_until > ?)",
-                "(m.valid_from IS NULL OR m.valid_from <= ?)",
-            ])
-            params += [today, today]
+            clauses.append(_VALID_NOW_SQL)
+            params.extend(_validity_params())
         rows = conn.execute(
             f"""SELECT em.source_id, ev.distance
                 FROM {vec_table} ev
@@ -1321,13 +1330,14 @@ class SQLiteStore(MnemosStore):
         if not source_ids:
             return []
         ph = ",".join("?" for _ in source_ids)
+        params = source_ids + [self.namespace]
         where_extra = ""
         if valid_only:
-            where_extra = (" AND (valid_until IS NULL OR valid_until > date('now', 'localtime'))"
-                           " AND (valid_from IS NULL OR valid_from <= date('now', 'localtime'))")
+            where_extra = " AND " + _VALID_NOW_SQL
+            params.extend(_validity_params())
         rows = conn.execute(
-            f"SELECT * FROM memories WHERE id IN ({ph}) AND namespace = ?{where_extra} ORDER BY created_at DESC",
-            source_ids + [self.namespace],
+            f"SELECT * FROM memories m WHERE id IN ({ph}) AND namespace = ?{where_extra} ORDER BY created_at DESC",
+            params,
         ).fetchall()
         return [self._row_to_memory(r) for r in rows]
 
@@ -1794,8 +1804,8 @@ class SQLiteStore(MnemosStore):
             where += " AND m.project = ?"
             params.append(project)
         if valid_only:
-            where += (" AND (m.valid_until IS NULL OR m.valid_until > date('now', 'localtime'))"
-                      " AND (m.valid_from IS NULL OR m.valid_from <= date('now', 'localtime'))")
+            where += " AND " + _VALID_NOW_SQL
+            params.extend(_validity_params())
         try:
             rows = conn.execute(
                 f"SELECT id, project, content, importance, type "
