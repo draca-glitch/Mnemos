@@ -198,6 +198,21 @@ class TestUpdate:
         assert m.update(mid, valid_until="2099-01-01")["status"] == "updated"
         assert m.update(mid, valid_until=None)["status"] == "updated"
 
+    @pytest.mark.parametrize("op_id", ["", "   ", None, False])
+    def test_undo_requires_an_operation_id(self, tmp_path, op_id):
+        m = _mnemos(tmp_path)
+        mids = [_put(m, content, importance=5) for content in ("F: first", "F: second")]
+        for mid in mids:
+            m.update(mid, importance=8, confirmed=False)
+        before = m.history()
+        assert len(before) == 2
+        for force in (False, True):
+            assert "error" in m.undo(op_id, force=force)
+        assert m.history() == before
+        assert m.history(op_id="") == []
+        assert all(m.store.get_memory(mid, increment_access=False).importance == 8
+                   for mid in mids)
+
     def test_history_and_undo_of_an_update(self, tmp_path):
         m = _mnemos(tmp_path)
         mid = _put(m, "F: before", importance=5)
