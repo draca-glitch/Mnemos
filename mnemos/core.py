@@ -1823,6 +1823,8 @@ class Mnemos:
         is itself recorded and can be undone with the op_id it returns."""
         if not getattr(self.store, "supports_history", False):
             return {"error": "this store keeps no history"}
+        if not isinstance(op_id, str) or not op_id.strip():
+            return {"error": "undo requires a non-empty operation ID"}
         rows = self.store.get_history(op_id=op_id, limit=1000000)
         if not rows:
             return {"error": f"no history for operation {op_id!r} in namespace {self.namespace!r}"}

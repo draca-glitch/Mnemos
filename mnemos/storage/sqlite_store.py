@@ -942,7 +942,7 @@ class SQLiteStore(MnemosStore):
     def get_history(self, op_id=None, memory_id=None, limit=200) -> list:
         conn = self._get_conn()
         where, params = "namespace = ?", [self.namespace]
-        if op_id:
+        if op_id is not None:
             where += " AND op_id = ?"
             params.append(op_id)
         if memory_id is not None:
