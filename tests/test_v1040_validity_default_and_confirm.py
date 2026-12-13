@@ -93,6 +93,34 @@ def test_cli_search_default_and_include_expired(store, expired_and_current, caps
     assert ids(json.loads(capsys.readouterr().out)) == {expired, current}
 
 
+@pytest.mark.parametrize("sep", ["T", " "])
+def test_validity_uses_local_time_within_the_day(store, monkeypatch, sep):
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2030, 5, 6, 12, 30, 0, 123456)
+
+    monkeypatch.setattr("mnemos.storage.sqlite_store.datetime", Clock)
+    monkeypatch.setattr("mnemos.core.datetime", Clock)
+    now = Clock.now().isoformat(sep)
+    later = now[:-1] + "7"
+    active = put(store, "anchor started", vector=vector(store), valid_from=now)
+    ending = put(store, "anchor ending", vector=vector(store), valid_until=later)
+    expired = put(store, "anchor expired", vector=vector(store), valid_until=now)
+    put(store, "anchor pending", vector=vector(store), valid_from=later)
+    expected = {active, ending}
+    assert set(store.search_fts("anchor")) == expected
+    assert {mid for mid, _ in store.search_vec(vector(store))} == expected
+    assert {r["id"] for r in store.get_briefing_memories("alice")} == expected
+    assert len(store.search_fts("anchor", valid_only=False)) == 4
+
+    root = put(store, "hub")
+    store.store_link(root, active, "related", 0.9)
+    store.store_link(root, expired, "related", 0.9)
+    hit = agent(store).search("hub", search_mode="fts", include_linked=True)["results"][0]
+    assert [r["id"] for r in hit["linked_memories"]] == [active]
+
+
 def test_store_level_defaults_agree(store):
     expired = put(store, "unique anchor", vector=vector(store), valid_until="2000-01-01")
     assert store.search_fts("unique anchor") == []

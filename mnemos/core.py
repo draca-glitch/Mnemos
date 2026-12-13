@@ -114,10 +114,10 @@ def _new_op_id():
     return datetime.now().strftime("%Y%m%d%H%M%S-") + secrets.token_hex(4)
 
 
-def _valid_today(valid_from, valid_until, today):
-    """Same rule as the valid_only search filter."""
-    return ((valid_until is None or valid_until > today)
-            and (valid_from is None or valid_from <= today))
+def _valid_now(valid_from, valid_until, now):
+    """Compare local ISO bounds just like the SQLite valid_only filter."""
+    return ((valid_until is None or valid_until.replace("T", " ") > now)
+            and (valid_from is None or valid_from.replace("T", " ") <= now))
 
 
 def _sigmoid(x):
@@ -646,8 +646,9 @@ class Mnemos:
         key = _series_key(content)
         if key is None:
             return []
-        today = datetime.now().strftime("%Y-%m-%d")
-        if not _valid_today(valid_from, valid_until, today):
+        now = datetime.now()
+        today = now.date().isoformat()
+        if not _valid_now(valid_from, valid_until, now.isoformat(" ", timespec="microseconds")):
             return []
         cml_type, series, new_date = key
         try:
@@ -1237,7 +1238,7 @@ class Mnemos:
         # originating result so callers can tell immediate links apart
         # from transitive ones.
         if include_linked and link_map:
-            today = datetime.now().date().isoformat()
+            now = datetime.now().isoformat(" ", timespec="microseconds")
             linked_cache = dict(memories)
             # Cap total linked nodes surfaced per result to keep response
             # sizes bounded. Graph blowup at depth=3 in a well-linked
@@ -1281,10 +1282,7 @@ class Mnemos:
                         linked = linked_cache.get(lid)
                         if linked is None or linked.status != "active":
                             continue
-                        if valid_only and (
-                            (linked.valid_until is not None and linked.valid_until <= today)
-                            or (linked.valid_from is not None and linked.valid_from > today)
-                        ):
+                        if valid_only and not _valid_now(linked.valid_from, linked.valid_until, now):
                             continue
                         collected.append({
                             "id": lid,
