@@ -24,8 +24,9 @@ MNEMOS_LLM_API_KEY, and MNEMOS_LLM_MODEL (+ optional per-phase overrides)
 drive the provider/model choice. Runs without Mnemos being installed as a
 package, just importable from this repo's root.
 
-Fact extraction and matching are cached by content hash in
-`./cml_fidelity_cache/` so reruns are free.
+Fact extraction is cached by prose hash.
+Fact matching is cached by judge model and rendered prompt. Cemelification is
+cached by model and prompt contents. All caches live in `./cml_fidelity_cache/`.
 
 Usage:
     python cml_fidelity_bench.py                    # full corpus
@@ -47,7 +48,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from mnemos.consolidation.llm import chat as llm_chat, is_configured  # noqa: E402
+from mnemos.consolidation.llm import _get_config, chat as llm_chat, is_configured  # noqa: E402
 from mnemos.consolidation.prompts import MERGE_SYSTEM  # noqa: E402
 
 
@@ -155,13 +156,13 @@ def extract_facts(text: str) -> list:
 
 def cemelify(prose: str) -> str:
     """Prose → CML using the production MERGE_SYSTEM prompt. Cached per model."""
-    h = _hash(prose)
+    user = CEMELIFY_USER_TEMPLATE.format(prose=prose)
+    h = _hash(json.dumps([MERGE_SYSTEM, user]))
     cache_file = _cache_path(f"cml_{_model_tag()}_{h}.json")
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             return json.load(f)["cml"]
 
-    user = CEMELIFY_USER_TEMPLATE.format(prose=prose)
     result = llm_chat(
         [
             {"role": "system", "content": MERGE_SYSTEM},
@@ -183,18 +184,17 @@ def cemelify(prose: str) -> str:
 
 def match_facts(originals: list, compressed: str) -> tuple:
     """LLM-judge which originals survived in compressed. Cached."""
-    key = _hash(compressed + "|" + "||".join(originals))
+    orig_str = "\n".join(f"- {o}" for o in originals)
+    user = FACT_MATCH_PROMPT.format(originals=orig_str, compressed=compressed)
+    key = _hash(json.dumps([_get_config()["model"], user]))
     cache_file = _cache_path(f"match_{key}.json")
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             d = json.load(f)
             return d["preserved"], d["dropped"]
 
-    orig_str = "\n".join(f"- {o}" for o in originals)
     result = llm_chat(
-        [{"role": "user", "content": FACT_MATCH_PROMPT.format(
-            originals=orig_str, compressed=compressed,
-        )}],
+        [{"role": "user", "content": user}],
         max_tokens=2000, temperature=0.0,
     )
     if not result:
