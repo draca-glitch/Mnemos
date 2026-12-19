@@ -6,6 +6,15 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.46.0] - 2026-12-19 (embedders outside fastembed's catalogue)
+
+### Added
+- **Custom embedders.** `MNEMOS_EMBED_MODEL` may now name a model fastembed does not ship in its catalogue, for example `intfloat/multilingual-e5-base` (768 dims) or `intfloat/multilingual-e5-small`. Mnemos registers it with fastembed before loading, the way the reranker has been registered since 10.33.0: Hugging Face repo = the model name, ONNX file `onnx/model.onnx` unless `MNEMOS_EMBED_MODEL_FILE` names another, width from `MNEMOS_EMBED_DIMS`. Pooling is CLS for names containing `bge` and mean for everything else (right for the e5 family); `MNEMOS_EMBED_POOLING` (`mean`, `cls`, `last_token`, `disabled`) overrides. Catalogue models are untouched. Before this, such a model made `embed()` print "is not supported in TextEmbedding" and return nothing.
+- `embed.probe()`: loads the effective embedder, embeds one short text and returns None or a one-line reason (load failure, or a width that differs from `MNEMOS_EMBED_DIMS`, with the value to set).
+
+### Fixed
+- **`mnemos reembed` refuses before it drops anything** when the configured embedder cannot be loaded or produces another width than configured. It used to back up, drop the vector index and then fill it with nothing, leaving the store on FTS only. The result now carries `error: "nothing was changed: ..."`. `--dry-run` is unchanged.
+
 ## [10.45.0] - 2026-12-10 (write safety, bounded regex, HTTP request checks)
 
 BEHAVIOUR CHANGE: `memory_bulk_rewrite` needs two calls, `memory_update`

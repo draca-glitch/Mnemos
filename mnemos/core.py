@@ -2070,6 +2070,15 @@ class Mnemos:
             result["would_reembed"] = self.store.count_active(self.namespace)
             return result
 
+        # Refuse before anything is dropped: with a model fastembed cannot
+        # load, embed() returns [] and the reset below would leave the store
+        # without a single vector.
+        from .embed import probe
+        problem = probe()
+        if problem:
+            result["error"] = f"nothing was changed: {problem}"
+            return result
+
         if backup:
             import time
             dest = f"{self.store.db_path}.pre-reembed-{time.strftime('%Y%m%d-%H%M%S')}"

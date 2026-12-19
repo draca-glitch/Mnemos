@@ -7,6 +7,7 @@ how they mark documents versus queries; _prefixes() resolves that per model so
 callers keep passing a plain "passage" / "query" role.
 """
 
+import os
 import hashlib
 import re
 import sys
@@ -79,6 +80,64 @@ def _clean_broken_cache():
             pass
 
 
+def _pooling_for(model):
+    """Pooling for a custom (non-catalogue) embedder.
+
+    MNEMOS_EMBED_POOLING (mean, cls, last_token, disabled) decides when set.
+    Otherwise the model name does: the BGE family is trained for CLS pooling,
+    the e5 family and most other sentence encoders for mean pooling.
+    """
+    from fastembed.common.model_description import PoolingType
+    name = os.environ.get("MNEMOS_EMBED_POOLING", "").strip().lower()
+    if not name:
+        name = "cls" if "bge" in model.lower() else "mean"
+    try:
+        return PoolingType[name.upper()]
+    except KeyError:
+        raise ValueError(
+            f"MNEMOS_EMBED_POOLING={name!r} is not a pooling fastembed knows "
+            f"({', '.join(m.lower() for m in PoolingType.__members__)})")
+
+
+def _register_if_custom(TextEmbedding):
+    """Register the effective embedder with fastembed when it is not built in.
+
+    fastembed only loads names from its own catalogue, which has
+    multilingual-e5-large but not e5-base or e5-small, and nothing a user
+    exports from their own training. Same approach as the reranker
+    (rerank._register_if_custom): a no-op for catalogue models, idempotent for
+    custom ones. The ONNX file defaults to onnx/model.onnx in the Hugging Face
+    repo; MNEMOS_EMBED_MODEL_FILE names another.
+    """
+    model = effective_model()
+    try:
+        known = {m["model"].lower() for m in TextEmbedding.list_supported_models()}
+    except Exception:
+        known = set()
+    if model.lower() in known:
+        return
+    try:
+        from fastembed.common.model_description import ModelSource
+        TextEmbedding.add_custom_model(
+            model=model,
+            pooling=_pooling_for(model),
+            normalization=True,
+            sources=ModelSource(hf=model),
+            dim=effective_dims(),
+            model_file=os.environ.get("MNEMOS_EMBED_MODEL_FILE",
+                                      "onnx/model.onnx"),
+            description="registered by mnemos", license="unknown",
+            size_in_gb=0.0)
+    except ValueError as e:
+        if "already registered" not in str(e):
+            raise
+    except (ImportError, AttributeError) as e:
+        import sys
+        print(f"Mnemos: could not register custom embedder {model} with "
+              f"fastembed ({e}); the load will fail if the model is not in "
+              "fastembed's catalogue", file=sys.stderr)
+
+
 def _get_model():
     global _instance, _last_used
     with _lock:
@@ -86,6 +145,7 @@ def _get_model():
             _resource.guard_memory()
             _clean_broken_cache()
             from fastembed import TextEmbedding
+            _register_if_custom(TextEmbedding)
             kwargs = {
                 "model_name": effective_model(),
                 "cache_dir": FASTEMBED_CACHE,
@@ -318,6 +378,25 @@ def _check_dims(actual):
             f"Set MNEMOS_EMBED_DIMS={actual} and re-embed the store "
             f"(drop embed_vec, then `mnemos embed-fill`)."
         )
+
+
+def probe():
+    """Load the effective embedder and embed one short text.
+
+    Returns None when it works, else a one-line reason. For callers that are
+    about to destroy vectors (reembed) and must know first that new ones can
+    be produced: embed() itself answers a failed load with an empty list.
+    """
+    try:
+        model = _get_model()
+        vec = next(iter(model.embed([f"{_prefixes()[0]}probe"], batch_size=1)))
+    except Exception as e:
+        return f"{effective_model()} cannot be loaded: {e}"
+    if len(vec) != effective_dims():
+        return (f"{effective_model()} produces {len(vec)}-dim vectors but the "
+                f"configured width is {effective_dims()}; set "
+                f"MNEMOS_EMBED_DIMS={len(vec)}")
+    return None
 
 
 def embed(texts, prefix="passage"):
