@@ -227,18 +227,22 @@ def decay_access_counts(conn, execute: bool = True):
 def cleanup_stale_links(conn, execute: bool = True):
     """Remove links where either endpoint is archived.
 
-    Returns the count of stale links. Only deletes when execute=True; a
-    dry run counts them via SELECT without mutating.
+    Lineage links (superseded_by, evolves, merged_into) say what an archived
+    memory became, so they stay as long as both rows exist. Returns the count
+    of stale links. Only deletes when execute=True; a dry run counts them via
+    SELECT without mutating.
     """
-    where = (
-        "source_id NOT IN (SELECT id FROM memories WHERE status='active') "
-        "OR target_id NOT IN (SELECT id FROM memories WHERE status='active')"
-    )
+    from .phases import LINEAGE_RELATIONS
+    lineage = ",".join(f"'{r}'" for r in sorted(LINEAGE_RELATIONS))
+    where = " OR ".join(
+        "NOT EXISTS (SELECT 1 FROM memories m "
+        f"WHERE m.id = memory_links.{end} AND (m.status = 'active' "
+        f"OR memory_links.relation_type IN ({lineage})))"
+        for end in ("source_id", "target_id"))
     try:
         if execute:
             n = conn.execute(f"DELETE FROM memory_links WHERE {where}").rowcount
-            if n:
-                conn.commit()
+            conn.commit()
         else:
             n = conn.execute(f"SELECT COUNT(*) FROM memory_links WHERE {where}").fetchone()[0]
         return n
@@ -259,8 +263,7 @@ def prune_retrieval_log(conn, execute: bool = True, days: "int | None" = None):
     try:
         if execute:
             n = conn.execute(f"DELETE FROM retrieval_log WHERE {where}", arg).rowcount
-            if n:
-                conn.commit()
+            conn.commit()
         else:
             n = conn.execute(f"SELECT COUNT(*) FROM retrieval_log WHERE {where}", arg).fetchone()[0]
         return n
@@ -297,6 +300,7 @@ def run_nyx_cycle(
             "(SQLiteStore or QdrantStore)."
         )
 
+    namespace = getattr(store, "namespace", None)
     conn.row_factory = sqlite3.Row
     _migrate_nyx_schema(conn)
 
@@ -363,8 +367,7 @@ def run_nyx_cycle(
     # outside the LLM block so SQL-only runs still triage, not just Phase 6.
     if 1 in phases:
         from .phases import load_memory_meta, phase_triage
-        meta = load_memory_meta(conn, project=project,
-                                namespace=getattr(store, 'namespace', None))
+        meta = load_memory_meta(conn, project=project, namespace=namespace)
         new_ids, surge_detected = phase_triage(conn, meta, last_run)
         is_surge = is_surge or surge_detected
         phase_stats["phase1"] = {"new_memories": len(new_ids), "surge": is_surge}
@@ -379,8 +382,7 @@ def run_nyx_cycle(
 
         log("Loading embeddings...")
         all_embeddings, mergeable_embeddings, mem_by_id = load_embeddings(
-            conn, project=project,
-            namespace=getattr(store, 'namespace', None)
+            conn, project=project, namespace=namespace
         )
 
         if len(all_embeddings) < 2:
@@ -398,20 +400,21 @@ def run_nyx_cycle(
 
             if 2 in phases:
                 phase_stats["phase2"] = phase_dedup(
-                    conn, mergeable_embeddings, mem_by_id, is_surge, execute=execute
+                    conn, mergeable_embeddings, mem_by_id, is_surge, execute=execute,
+                    namespace=namespace
                 )
                 if execute:
                     p1 = phase_stats["phase2"]
                     if (p1.get("tight_merged", 0) + p1.get("topic_merged", 0)) > 0:
                         log("Reloading embeddings after merges...")
                         all_embeddings, mergeable_embeddings, mem_by_id = load_embeddings(
-                            conn, project=project,
-                            namespace=getattr(store, 'namespace', None)
+                            conn, project=project, namespace=namespace
                         )
 
             if 3 in phases:
                 phase_stats["phase3"] = phase_weave(
-                    conn, all_embeddings, mem_by_id, is_surge, execute=execute
+                    conn, all_embeddings, mem_by_id, is_surge, execute=execute,
+                    namespace=namespace
                 )
 
             if 4 in phases:
@@ -424,7 +427,7 @@ def run_nyx_cycle(
                 # whose facts are predominantly protected.
                 phase_stats["phase4"] = phase_contradict(
                     conn, all_embeddings, mem_by_id, is_surge,
-                    execute=execute, judge=judge_mode
+                    execute=execute, judge=judge_mode, namespace=namespace
                 )
                 if execute:
                     p4 = phase_stats["phase4"]
@@ -435,8 +438,7 @@ def run_nyx_cycle(
                         # a just-archived source.
                         log("Reloading embeddings after supersedes...")
                         all_embeddings, mergeable_embeddings, mem_by_id = load_embeddings(
-                            conn, project=project,
-                            namespace=getattr(store, 'namespace', None)
+                            conn, project=project, namespace=namespace
                         )
 
             if 5 in phases:
@@ -452,7 +454,8 @@ def run_nyx_cycle(
                         should_synth = False
                 if should_synth:
                     phase_stats["phase5"] = phase_synthesize(
-                        conn, all_embeddings, mem_by_id, execute=execute
+                        conn, all_embeddings, mem_by_id, execute=execute,
+                        namespace=namespace
                     )
 
     # --- Phase 6: Bookkeeping (runs even without an LLM; respects execute) ---

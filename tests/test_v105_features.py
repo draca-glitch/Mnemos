@@ -62,7 +62,8 @@ class TestStaleLinksRespectExecute:
     def _stale_conn(self):
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, status TEXT)")
-        conn.execute("CREATE TABLE memory_links (source_id INTEGER, target_id INTEGER)")
+        conn.execute("CREATE TABLE memory_links (source_id INTEGER, target_id INTEGER, "
+                     "relation_type TEXT DEFAULT 'related')")
         conn.execute("INSERT INTO memories (id, status) VALUES (1, 'active')")
         conn.execute("INSERT INTO memory_links (source_id, target_id) VALUES (1, 2)")  # target 2 absent -> stale
         conn.commit()

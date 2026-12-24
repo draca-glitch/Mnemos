@@ -111,6 +111,10 @@ class MnemosStore(ABC):
         Core regenerates embeddings when project/content/tags/type/layer change.
         """
 
+    def raise_importance(self, mid: int, importance: int) -> bool:
+        """Raise importance because the memory is read often."""
+        return self.update_memory(mid, {"importance": importance})
+
     @abstractmethod
     def delete_memory(self, mid: int, hard: bool = False) -> bool:
         """Soft delete (status='archived') or hard delete with vector cleanup."""

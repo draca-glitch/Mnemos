@@ -124,6 +124,9 @@ class _TorchNliScorer:
             elif "contra" in label:
                 self.idx["contra"] = i
 
+    def fits(self, premise, hypothesis):
+        return _pair_fits(self.tokenizer, premise, hypothesis)
+
     def score(self, premise, hypothesis):
         with self._torch.no_grad():
             enc = self.tokenizer(premise, hypothesis, return_tensors="pt",
@@ -169,6 +172,9 @@ class _OnnxNliScorer:
             sess_options=_onnx_session_options(),
             providers=["CPUExecutionProvider"])
         self._input_names = {i.name for i in self.session.get_inputs()}
+
+    def fits(self, premise, hypothesis):
+        return _pair_fits(self.tokenizer, premise, hypothesis)
 
     def score(self, premise, hypothesis):
         np = self._np
@@ -227,6 +233,20 @@ def maybe_unload(force=False):
     return True
 
 
+def _pair_fits(tokenizer, a, b):
+    return len(tokenizer(a, b, truncation=False)["input_ids"]) <= NLI_MAX_LENGTH
+
+
+def _fits(a, b):
+    """Whether the routed model sees both texts whole. A token covers at least
+    one UTF-8 byte, so short pairs need no tokenizer call."""
+    if len(a.encode("utf-8", "replace")) + len(b.encode("utf-8", "replace")) \
+            <= NLI_MAX_LENGTH - 8:
+        return True
+    scorer = _get_scorer(multilingual=not (is_english(a) and is_english(b)))
+    return scorer.fits(a, b)
+
+
 def _score_pair(a, b):
     """Both directions through the routed scorer. Returns ((e1,c1),(e2,c2))."""
     multilingual = not (is_english(a) and is_english(b))
@@ -252,11 +272,17 @@ def p_contradiction(a, b):
 def bidirectional_entailment(a, b):
     """Min-direction P(entailment): duplicate = each side entails the other.
 
-    None when no backend is usable.
+    None when no backend is usable. 0.0 when the pair is longer than the model
+    reads: the tail would be cut off unseen, and a caller acting on the score
+    would drop whatever is unique in it. Identical texts are 1.0 at any length.
     """
     if not is_available():
         return None
+    if a.strip() == b.strip():
+        return 1.0
     try:
+        if not _fits(a, b):
+            return 0.0
         (e1, _), (e2, _) = _score_pair(a, b)
     except Exception:
         return None
@@ -266,11 +292,14 @@ def bidirectional_entailment(a, b):
 def p_entailment(premise, hypothesis):
     """One-direction P(entailment): does the premise text state the
     hypothesis? Used by the phase-3 novelty gate (an insight entailed by
-    either source alone is a restatement). None when no backend is usable.
+    either source alone is a restatement). None when no backend is usable,
+    0.0 when the pair is longer than the model reads.
     """
     if not is_available():
         return None
     try:
+        if not _fits(premise, hypothesis):
+            return 0.0
         multilingual = not (is_english(premise) and is_english(hypothesis))
         scorer = _get_scorer(multilingual=multilingual)
         e, _ = scorer.score(premise, hypothesis)
@@ -354,6 +383,10 @@ def line_max_duplicate(a, b, top_k=8):
     best = 0.0
     try:
         for la, lb in pairs:
+            if la == lb:
+                return 1.0
+            if not _fits(la, lb):
+                continue
             multilingual = not (is_english(la) and is_english(lb))
             scorer = _get_scorer(multilingual=multilingual)
             e1, _ = scorer.score(la, lb)

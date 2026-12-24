@@ -16,7 +16,9 @@ Recommended for personal/small-team deployments up to ~10K memories on SSD,
 ~5K on HDD. Beyond that, use QdrantStore or PostgresStore.
 """
 
+import json
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timedelta
 import struct
@@ -64,90 +66,105 @@ def _summarize_quick_check(rows):
     return False, shown
 
 
+def new_op_id():
+    return datetime.now().strftime("%Y%m%d%H%M%S-") + secrets.token_hex(4)
+
+
+def record_history_conn(conn, op_id, operation, namespace, memory_id, changes):
+    """Write one memory_history row per changed field ({field: (old, new)})
+    inside the caller's transaction."""
+    rows = [(op_id, operation, namespace, memory_id, field, old, new)
+            for field, (old, new) in changes.items() if old != new]
+    if rows:
+        conn.executemany(
+            "INSERT INTO memory_history "
+            "(op_id, operation, namespace, memory_id, field, old_value, new_value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+
+
+_TIER_TABLES = {"active": ("embed_vec", "embed_meta"),
+                "archived": ("embed_vec_arch", "embed_meta_arch")}
+
+
+def _drop_tier_embedding_conn(conn, tier, mid, source_key="memory"):
+    vec, meta = _TIER_TABLES[tier]
+    row = conn.execute(
+        f"SELECT id FROM {meta} WHERE source_db = ? AND source_id = ?",
+        (source_key, mid)).fetchone()
+    if row:
+        conn.execute(f"DELETE FROM {vec} WHERE {_vec_join_col_conn(conn, vec)} = ?", (row[0],))
+        conn.execute(f"DELETE FROM {meta} WHERE id = ?", (row[0],))
+
+
+def _put_tier_embedding_conn(conn, tier, mid, blob, text_hash, model, source_key="memory"):
+    """Insert or replace a packed vector in one tier. Handles both vec0
+    schemas (implicit rowid, declared id PK). Never commits."""
+    vec, meta = _TIER_TABLES[tier]
+    _drop_tier_embedding_conn(conn, tier, mid, source_key)
+    if _vec_join_col_conn(conn, vec) == "id":
+        rowid = conn.execute(
+            f"INSERT INTO {meta} (source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?)",
+            (source_key, mid, text_hash, model)).lastrowid
+        conn.execute(f"INSERT INTO {vec}(id, embedding) VALUES (?, ?)", (rowid, blob))
+    else:
+        rowid = conn.execute(f"INSERT INTO {vec}(embedding) VALUES (?)", (blob,)).lastrowid
+        conn.execute(
+            f"INSERT INTO {meta} (id, source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?, ?)",
+            (rowid, source_key, mid, text_hash, model))
+
+
 def _store_archived_embedding_conn(conn, mid, embedding, text_hash=None,
                                    commit=True, model=None,
                                    source_key="memory"):
-    """Insert or replace a memory's embedding in the tier-2 archived index.
-
-    Handles both embed_vec_arch schemas (implicit rowid vs declared id PK),
-    same policy as _store_embedding on the active side."""
-    join_col = _arch_join_col(conn)
-    existing = conn.execute(
-        "SELECT id FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
-        (source_key, mid),
-    ).fetchone()
-    if existing:
-        conn.execute(f"DELETE FROM embed_vec_arch WHERE {join_col} = ?",
-                     (existing[0],))
-        conn.execute(
-            "DELETE FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
-            (source_key, mid),
-        )
-    if join_col == "id":
-        cur = conn.execute(
-            "INSERT INTO embed_meta_arch (source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?)",
-            (source_key, mid, text_hash, model),
-        )
-        meta_id = cur.lastrowid
-        conn.execute(
-            "INSERT INTO embed_vec_arch(id, embedding) VALUES (?, ?)",
-            (meta_id, _serialize_vec(embedding)),
-        )
-    else:
-        cur = conn.execute(
-            "INSERT INTO embed_vec_arch(embedding) VALUES (?)",
-            (_serialize_vec(embedding),),
-        )
-        vec_id = cur.lastrowid
-        conn.execute(
-            "INSERT INTO embed_meta_arch (id, source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?, ?)",
-            (vec_id, source_key, mid, text_hash, model),
-        )
+    """Insert or replace a memory's embedding in the tier-2 archived index."""
+    _put_tier_embedding_conn(conn, "archived", mid, _serialize_vec(embedding),
+                             text_hash, model, source_key)
     if commit:
         conn.commit()
 
 
-def move_embedding_to_archive_conn(conn, mid, source_key="memory"):
-    """Move a memory's vector from the active index into the archived index.
+def _move_embedding_conn(conn, mid, source_tier, target_tier, source_key="memory"):
+    """Move a vector between the active and the archived index.
 
-    Conn-level implementation shared by the store method, the consolidation
-    phases (which archive via raw UPDATEs and previously leaked vectors,
-    the 51-gap finding of the 2026-07-07 forensic audit) and external
-    plumbing. Returns False when there is no active embedding to move."""
-    active_col = _vec_join_col_conn(conn, "embed_vec")
-    meta = conn.execute(
-        "SELECT id, text_hash, model FROM embed_meta WHERE source_db = ? AND source_id = ?",
-        (source_key, mid),
-    ).fetchone()
-    if not meta:
+    Inside an open transaction this joins it: no commit, no rollback, errors
+    propagate, so the caller's unit of work stays all-or-nothing. Otherwise
+    the move is its own transaction. Returns False when there is no vector to
+    move."""
+    vec, meta = _TIER_TABLES[source_tier]
+    row = conn.execute(
+        f"SELECT id, text_hash, model FROM {meta} WHERE source_db = ? AND source_id = ?",
+        (source_key, mid)).fetchone()
+    if not row:
         return False
-    meta_id, meta_hash, meta_model = meta[0], meta[1], meta[2]
     vrow = conn.execute(
-        f"SELECT vec_to_json(embedding) AS j FROM embed_vec WHERE {active_col} = ?",
-        (meta_id,),
-    ).fetchone()
+        f"SELECT embedding FROM {vec} WHERE {_vec_join_col_conn(conn, vec)} = ?",
+        (row[0],)).fetchone()
     if not vrow or vrow[0] is None:
         return False
-    import json as _json
-    # Insert-into-arch and delete-from-active commit together: a crash in
-    # between must not leave the vector in both indexes (invisible to the
-    # reconcile check, which only looks for missing arch copies).
-    if not conn.in_transaction:
+    own = not conn.in_transaction
+    if own:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        _store_archived_embedding_conn(conn, mid, _json.loads(vrow[0]),
-                                       meta_hash, commit=False,
-                                       model=meta_model, source_key=source_key)
-        conn.execute(f"DELETE FROM embed_vec WHERE {active_col} = ?", (meta_id,))
-        conn.execute(
-            "DELETE FROM embed_meta WHERE source_db = ? AND source_id = ?",
-            (source_key, mid),
-        )
-        conn.commit()
+        _put_tier_embedding_conn(conn, target_tier, mid, vrow[0], row[1], row[2], source_key)
+        _drop_tier_embedding_conn(conn, source_tier, mid, source_key)
+        if own:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if own:
+            conn.rollback()
         raise
     return True
+
+
+def move_embedding_to_archive_conn(conn, mid, source_key="memory"):
+    """Active index -> archived index. See _move_embedding_conn for the
+    transaction rules."""
+    return _move_embedding_conn(conn, mid, "active", "archived", source_key)
+
+
+def move_embedding_to_active_conn(conn, mid, source_key="memory"):
+    """Archived index -> active index, for a memory that is restored."""
+    return _move_embedding_conn(conn, mid, "archived", "active", source_key)
 
 
 def like_escape(text):
@@ -486,7 +503,8 @@ class SQLiteStore(MnemosStore):
                 updated_at TEXT DEFAULT (datetime('now', 'localtime')),
                 last_accessed TEXT DEFAULT NULL,
                 last_confirmed TEXT DEFAULT NULL,
-                nyx_processed TEXT DEFAULT NULL
+                nyx_processed TEXT DEFAULT NULL,
+                base_importance INTEGER DEFAULT NULL
             )
         """)
         # Pre-v10 DBs may predate columns that v10.x adds (notably namespace
@@ -509,6 +527,9 @@ class SQLiteStore(MnemosStore):
             ("verified",          "INTEGER DEFAULT 0"),
             ("last_confirmed",    "TEXT DEFAULT NULL"),
             ("last_accessed",     "TEXT DEFAULT NULL"),
+            # v10.47.0: what importance was before reads raised it, NULL
+            # when no read did. Access decay never goes below it.
+            ("base_importance",   "INTEGER DEFAULT NULL"),
             ("updated_at",        "TEXT DEFAULT (datetime('now', 'localtime'))"),
         ]
         for col, coldef in _column_backfills:
@@ -863,7 +884,7 @@ class SQLiteStore(MnemosStore):
                 self._record_history(conn, history[0], history[1], current, safe_fields)
             rowcount = 0
             if safe_fields:
-                set_clause = ", ".join(f"{k} = ?" for k in safe_fields.keys())
+                set_clause = self._set_clause(safe_fields)
                 params = list(safe_fields.values()) + [mid, self.namespace]
                 cur = conn.execute(
                     f"UPDATE memories SET {set_clause}, updated_at = datetime('now', 'localtime') WHERE id = ? AND namespace = ?",
@@ -877,28 +898,75 @@ class SQLiteStore(MnemosStore):
                     conn.rollback()
                     return False
                 rowcount = 1
-            if embedding is not None:
-                self._store_embedding(mid, embedding, text_hash=text_hash,
-                                      commit=False)
+            self._sync_vector_tier(conn, current, safe_fields, embedding, text_hash)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
         return rowcount > 0
 
-    def _record_history(self, conn, op_id, operation, current, fields):
-        rows = [
-            (op_id, operation, self.namespace, current["id"], k, current[k], v)
-            for k, v in fields.items() if current[k] != v
-        ]
-        if rows:
-            conn.executemany(
-                "INSERT INTO memory_history "
-                "(op_id, operation, namespace, memory_id, field, old_value, new_value) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+    @staticmethod
+    def _set_clause(fields):
+        clause = ", ".join(f"{k} = ?" for k in fields)
+        if "importance" in fields:
+            clause += ", base_importance = NULL"
+        return clause
 
-    def apply_memory_changes(self, changes, op_id, operation) -> int:
+    def raise_importance(self, mid: int, importance: int) -> bool:
+        """Access-driven bump. Remembers the importance the memory had before
+        reads raised it, so decay can go back to that and no further."""
+        conn = self._get_conn()
+        cur = conn.execute(
+            "UPDATE memories SET base_importance = COALESCE(base_importance, importance), "
+            "importance = ?, updated_at = datetime('now', 'localtime') "
+            "WHERE id = ? AND namespace = ? AND importance < ?",
+            (importance, mid, self.namespace, importance))
+        conn.commit()
+        return cur.rowcount > 0
+
+    def _sync_vector_tier(self, conn, current, fields, embedding, text_hash):
+        """Keep the vector in the index that matches the row's status, inside
+        the caller's transaction."""
+        mid = current["id"]
+        status = fields.get("status", current["status"])
+        if embedding is not None:
+            if status == "archived":
+                self._store_archived_embedding(mid, embedding, text_hash=text_hash,
+                                               commit=False)
+                _drop_tier_embedding_conn(conn, "active", mid, self.SOURCE_KEY)
+            else:
+                self._store_embedding(mid, embedding, text_hash=text_hash, commit=False)
+                _drop_tier_embedding_conn(conn, "archived", mid, self.SOURCE_KEY)
+        elif status != current["status"] and self.vector_ready_for(mid, status):
+            move = (move_embedding_to_archive_conn if status == "archived"
+                    else move_embedding_to_active_conn)
+            move(conn, mid, source_key=self.SOURCE_KEY)
+
+    def vector_ready_for(self, mid: int, status: str) -> bool:
+        """True when a change to `status` can keep the existing vector: it is
+        already in that tier, or in the other one at the same width. False
+        means the caller should re-embed."""
+        conn = self._get_conn()
+        target, source = (("archived", "active") if status == "archived"
+                          else ("active", "archived"))
+        for tier in (target, source):
+            _, meta = _TIER_TABLES[tier]
+            if conn.execute(f"SELECT 1 FROM {meta} WHERE source_db = ? AND source_id = ?",
+                            (self.SOURCE_KEY, mid)).fetchone():
+                return tier == target or self.get_vec_dims() == self.get_arch_vec_dims()
+        return False
+
+    def _record_history(self, conn, op_id, operation, current, fields):
+        record_history_conn(conn, op_id, operation, self.namespace, current["id"],
+                            {k: (current[k], v) for k, v in fields.items()})
+
+    def apply_memory_changes(self, changes, op_id, operation, links=None) -> int:
         """Write several memories in ONE transaction, history first.
+
+        `links` ({memory_id: (remove, add)}, each a list of [source_id,
+        target_id, relation, strength]) changes links in the same transaction
+        and records that under the memory; a link to a memory that is gone is
+        not put back.
 
         Each change is a dict: id, fields, optional embedding/text_hash, and
         optional `expect` (field -> value the row must still hold). A missing
@@ -923,16 +991,27 @@ class SQLiteStore(MnemosStore):
                     if current[k] != v:
                         raise ValueError(f"memory #{mid} changed since it was read ({k})")
                 self._record_history(conn, op_id, operation, current, fields)
-                set_clause = ", ".join(f"{k} = ?" for k in fields)
+                set_clause = self._set_clause(fields)
                 conn.execute(
                     f"UPDATE memories SET {set_clause}, updated_at = datetime('now', 'localtime') "
                     "WHERE id = ? AND namespace = ?",
                     list(fields.values()) + [mid, self.namespace],
                 )
-                if change.get("embedding") is not None:
-                    self._store_embedding(mid, change["embedding"],
-                                          text_hash=change.get("text_hash"), commit=False)
+                self._sync_vector_tier(conn, current, fields, change.get("embedding"),
+                                       change.get("text_hash"))
                 written += 1
+            for mid, (remove, add) in (links or {}).items():
+                conn.executemany(
+                    "DELETE FROM memory_links WHERE source_id = ? AND target_id = ? "
+                    "AND relation_type = ?", [link[:3] for link in remove])
+                conn.executemany(
+                    "INSERT OR IGNORE INTO memory_links "
+                    "(source_id, target_id, relation_type, strength) "
+                    "SELECT ?, ?, ?, ? WHERE "
+                    "(SELECT COUNT(*) FROM memories WHERE id IN (?, ?) AND namespace = ?) = 2",
+                    [(*link, link[0], link[1], self.namespace) for link in add])
+                record_history_conn(conn, op_id, operation, self.namespace, mid,
+                                    {"links": (json.dumps(remove), json.dumps(add))})
             conn.commit()
         except Exception:
             conn.rollback()

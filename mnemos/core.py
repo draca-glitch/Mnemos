@@ -29,7 +29,7 @@ from datetime import datetime
 from typing import Optional
 
 from .storage.base import MnemosStore, Memory
-from .storage.sqlite_store import SQLiteStore, _summarize_quick_check
+from .storage.sqlite_store import SQLiteStore, _summarize_quick_check, new_op_id as _new_op_id
 from .embed import embed, prep_memory_text, text_hash as embed_text_hash
 from .rerank import rerank, rrf_merge
 from .query import fts_dedup
@@ -110,14 +110,27 @@ def _check_iso(value, field):
     raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD) or null, got {value!r}")
 
 
-def _new_op_id():
-    return datetime.now().strftime("%Y%m%d%H%M%S-") + secrets.token_hex(4)
-
-
 def _valid_today(valid_from, valid_until, today):
     """Same rule as the valid_only search filter."""
     return ((valid_until is None or valid_until > today)
             and (valid_from is None or valid_from <= today))
+
+
+def protection_reason(mem):
+    """Why no automatic verdict may expire or archive this memory, or None.
+
+    Shared by the dated-series evolution at store time and the Nyx phase 4
+    judge. `mem` is a Memory or a row dict."""
+    get = mem.get if isinstance(mem, dict) else lambda k, d=None: getattr(mem, k, d)
+    if get("verified"):
+        return "verified"
+    if (5 if get("importance") is None else get("importance")) >= 9:
+        return "importance>=9"
+    if get("consolidation_lock"):
+        return "consolidation-locked"
+    if "evergreen" in (get("tags") or "").lower():
+        return "evergreen"
+    return None
 
 
 def _sigmoid(x):
@@ -640,8 +653,10 @@ class Mnemos:
         band as unrelated same-topic pairs.
 
         Effect mirrors phase 4 EVOLVED: link older -> newer `evolves`, set
-        the older memory's valid_until to today. Verified or importance>=9
-        memories get the link only, like phase 4's guard.
+        the older memory's valid_until to today, with a memory_history row.
+        A verified, importance>=9, consolidation-locked or evergreen memory
+        gets the link only: protection_reason is the guard phase 4 uses for
+        both EVOLVED and SUPERSEDED.
         """
         key = _series_key(content)
         if key is None:
@@ -675,10 +690,10 @@ class Mnemos:
                 continue
             entry = {"id": mid, "date": old_key[2], "link": "evolves",
                      "distance": round(float(near[mid]), 4)}
-            guarded = bool(getattr(mem, "verified", 0)) or getattr(mem, "importance", 5) >= 9
-            if guarded:
+            guard = protection_reason(mem)
+            if guard:
                 entry["valid_until"] = None
-                entry["guard"] = "verified or importance>=9: link only"
+                entry["guard"] = f"{guard}: link only"
             else:
                 self._store_update(mid, {"valid_until": today}, op_id, "series-evolves")
                 entry["valid_until"] = today
@@ -1413,7 +1428,7 @@ class Mnemos:
                 new_importance = min_imp
                 break
         if new_importance != memory.importance:
-            self.store.update_memory(mid, {"importance": new_importance})
+            self.store.raise_importance(mid, new_importance)
             memory.importance = new_importance
 
         # Useful-loop (v10.17.0): drilling into a memory shortly after a
@@ -1507,7 +1522,10 @@ class Mnemos:
                 fields[bool_field] = 1 if fields[bool_field] else 0
 
         # Keep every field used by prep_memory_text in this invalidation set.
-        needs_embed = any(k in fields for k in ("project", "content", "tags", "type", "layer"))
+        text_changed = any(k in fields for k in ("project", "content", "tags", "type", "layer"))
+        needs_embed = text_changed or (
+            "status" in fields and hasattr(self.store, "vector_ready_for")
+            and not self.store.vector_ready_for(mid, fields["status"]))
         embedding = None
         thash = None
         if needs_embed:
@@ -1544,6 +1562,10 @@ class Mnemos:
                 result["warning"] = (
                     "content changed but re-embedding failed; vector is stale "
                     "until the next embed sync"
+                ) if text_changed else (
+                    "status changed but the memory has no vector for its new "
+                    "state and embedding failed; run `mnemos embed-fill` "
+                    "(active) or `mnemos reindex-archived` (archived)"
                 )
         return result
 
@@ -1816,7 +1838,11 @@ class Mnemos:
 
     def undo(self, op_id: str, force: bool = False) -> dict:
         """Restore the values an operation (update, bulk_rewrite,
-        series-evolves, or an earlier undo) overwrote, in one transaction.
+        series-evolves, a Nyx merge, verdict or access decay, or an earlier
+        undo) overwrote, in one transaction. Undoing a merge restores the
+        sources with their links and archives the merged memory; the cycle
+        does not merge the same sources again. Undoing a verdict replaces its
+        link with contradiction-cleared, so the pair is not judged again.
 
         Refused when a touched field no longer holds the value the operation
         wrote, i.e. something changed it since, unless force=True. The undo
@@ -1826,13 +1852,28 @@ class Mnemos:
         rows = self.store.get_history(op_id=op_id, limit=1000000)
         if not rows:
             return {"error": f"no history for operation {op_id!r} in namespace {self.namespace!r}"}
-        per = {}
+        per, links = {}, {}
         for r in reversed(rows):
+            if r["field"] == "links":
+                before, after = (json.loads(r[k] or "[]") for k in ("old_value", "new_value"))
+                if r["operation"] in ("nyx-superseded", "nyx-evolved"):
+                    before += [[s, t, "contradiction-cleared", 0.1] for s, t, *_ in after]
+                links[r["memory_id"]] = (after, before)
+                continue
             fields = per.setdefault(r["memory_id"], {})
             if r["field"] in fields:
                 fields[r["field"]] = (fields[r["field"]][0], r["new_value"])
             else:
                 fields[r["field"]] = (r["old_value"], r["new_value"])
+        if rows[0]["operation"] == "nyx-merge" and not force:
+            edited = [mid for mid, fields in per.items()
+                      if fields.get("status", ("",))[0] == "archived"
+                      and any(h["field"] == "content" and h["id"] > rows[0]["id"]
+                              for h in self.store.get_history(memory_id=mid, limit=1000000))]
+            if edited:
+                return {"error": f"merged memories {edited} were edited since the merge and would "
+                                 "be archived with the edit; nothing was restored (force=True "
+                                 "overrides)"}
         mems = self.store.get_memories_by_ids(list(per))
         missing = sorted(set(per) - set(mems))
         if missing:
@@ -1843,7 +1884,9 @@ class Mnemos:
             change = {"id": mid, "fields": restore}
             if not force:
                 change["expect"] = {f: new for f, (_old, new) in fields.items()}
-            if any(f in restore for f in ("project", "content", "tags", "type", "layer")):
+            if (any(f in restore for f in ("project", "content", "tags", "type", "layer"))
+                    or ("status" in restore
+                        and not self.store.vector_ready_for(mid, restore["status"]))):
                 merged = {**mems[mid].to_dict(), **restore}
                 texts.append((len(changes), prep_memory_text(
                     merged.get("project", ""), merged.get("content", ""),
@@ -1857,7 +1900,8 @@ class Mnemos:
                 changes[i]["text_hash"] = embed_text_hash(text)
         new_op = _new_op_id()
         try:
-            written = self.store.apply_memory_changes(changes, new_op, f"undo:{op_id}")
+            written = self.store.apply_memory_changes(changes, new_op, f"undo:{op_id}",
+                                                      links=links)
         except ValueError as e:
             return {"error": f"{e}; nothing was restored (force=True overrides)"}
         result = {"undone": op_id, "op_id": new_op, "memories": written,

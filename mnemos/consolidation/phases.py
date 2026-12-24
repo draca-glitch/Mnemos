@@ -20,10 +20,10 @@ mnemos.consolidation.prompts
 import json
 import os
 import re
-import sqlite3
 import struct
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -55,14 +55,81 @@ from ..constants import (
 )
 from .mechanical import mechanical_merge_cluster
 from .. import nli
+from ..core import protection_reason
+from ..storage.sqlite_store import (
+    move_embedding_to_archive_conn, new_op_id, record_history_conn,
+)
+
+# Relations that record what a memory became. They outlive the archiving of
+# an endpoint: for an archived memory they are the audit trail.
+LINEAGE_RELATIONS = frozenset({"superseded_by", "evolves", "merged_into", "merged-into"})
 
 
 def _active_namespace():
-    """Namespace for memories Nyx creates, same resolution as the MCP server
-    and CLI. Without this, consolidation outputs land in 'default' and become
-    invisible to every namespace-filtered search: the cycle would archive
-    visible memories and replace them with unreachable ones."""
+    """Fallback for direct callers that name no namespace, same resolution as
+    the MCP server and CLI. The cycle itself passes its store's namespace:
+    `mnemos --self` reads another one than the environment names."""
     return os.environ.get("MNEMOS_NAMESPACE", DEFAULT_NAMESPACE)
+
+
+def _namespace_of(mem_by_id):
+    """The namespace a snapshot was read from."""
+    return next((m["namespace"] for m in mem_by_id.values() if m.get("namespace")),
+                None) or _active_namespace()
+
+
+class _Skipped(Exception):
+    """A consolidation write that must not happen; carries the reason."""
+
+
+@contextmanager
+def _write_tx(conn):
+    """One all-or-nothing consolidation write. The write lock is taken first,
+    so what is re-read inside cannot change before the commit."""
+    if conn.in_transaction:
+        raise RuntimeError("the connection already has an open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _read_row(conn, mid):
+    cur = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,))
+    row = cur.fetchone()
+    return dict(zip([d[0] for d in cur.description], row)) if row else None
+
+
+_DECISION_FIELDS = ("content", "updated_at")
+# updated_at has one-second resolution, so a full snapshot (one that carries
+# it) is compared on everything a merge or a verdict depends on.
+_SNAPSHOT_FIELDS = _DECISION_FIELDS + (
+    "project", "tags", "importance", "verified", "consolidation_lock", "subcategory",
+    "type", "valid_from", "valid_until")
+
+
+def _changed_since(row, snapshot):
+    """True when a memory is not the one the snapshot was taken of: gone,
+    archived, or edited. Phases 2 and 4 decide on texts read minutes earlier."""
+    if row is None or row["status"] != "active":
+        return True
+    fields = _SNAPSHOT_FIELDS if "updated_at" in snapshot else _DECISION_FIELDS
+    return any(k in snapshot and row[k] != snapshot[k] for k in fields)
+
+
+def _validity_window(mem):
+    return mem.get("valid_from") or None, mem.get("valid_until") or None
+
+
+def _is_current(mem):
+    """Same rule as the valid_only search filter."""
+    valid_from, valid_until = _validity_window(mem)
+    today = time.strftime("%Y-%m-%d")
+    return ((valid_until is None or valid_until > today)
+            and (valid_from is None or valid_from <= today))
 
 
 def _merge_prompt():
@@ -93,14 +160,17 @@ def _vec_join_col(conn):
         return "rowid"
 
 
-def archive_memory(conn, mid, tag_suffix=None):
+def archive_memory(conn, mid, tag_suffix=None, history=None):
     """Archive a memory and move its vector into the tier-2 index.
 
     The single correct way for consolidation to archive: the raw
     status-UPDATE-only path leaked vectors (archived memories invisible to
     tier-2 recall until reindex-archived; 51 gaps found in prod 2026-07-07).
-    The vector move never blocks the archive itself.
+    Joins the caller's transaction; an error in the vector move propagates so
+    the caller can roll back. history=(op_id, operation) records the previous
+    status and tags in memory_history.
     """
+    before = _read_row(conn, mid) if history else None
     if tag_suffix:
         conn.execute(
             "UPDATE memories SET status = 'archived', "
@@ -114,11 +184,11 @@ def archive_memory(conn, mid, tag_suffix=None):
             "updated_at = datetime('now', 'localtime') WHERE id = ?",
             (mid,),
         )
-    try:
-        from ..storage.sqlite_store import move_embedding_to_archive_conn
-        move_embedding_to_archive_conn(conn, mid, source_key="memory")
-    except Exception:
-        pass
+    move_embedding_to_archive_conn(conn, mid, source_key="memory")
+    if before:
+        after = _read_row(conn, mid)
+        record_history_conn(conn, history[0], history[1], before["namespace"], mid,
+                            {k: (before[k], after[k]) for k in ("status", "tags")})
 
 
 def store_embeddings(conn, tuples, model=None):
@@ -197,11 +267,15 @@ def load_embeddings(conn, project=None, namespace=None):
         if m.get("importance", 5) >= SKIP_IMPORTANCE:
             skip_ids.add(mid)
         tags = m.get("tags", "") or ""
-        if "evergreen" in tags:
+        if "evergreen" in tags.lower():
             skip_ids.add(mid)
         if m.get("consolidation_lock"):
             skip_ids.add(mid)
         if m.get("type") == "decision":
+            skip_ids.add(mid)
+        # A merged memory is current; an expired or future source would come
+        # back as a current fact.
+        if not _is_current(m):
             skip_ids.add(mid)
 
     # Load embeddings from vec tables
@@ -316,8 +390,23 @@ def nli_cluster_gate(cluster, mem_by_id, tau=None):
     return [mid for mid in members if shares[mid]]
 
 
+def undone_merge_pairs(conn, namespace):
+    """Pairs of memories whose merge was undone. The rejection stands: the
+    next cycle would otherwise find the same cluster and merge it again."""
+    ops = defaultdict(set)
+    for op_id, mid in conn.execute(
+            "SELECT m.op_id, m.memory_id FROM memory_history m "
+            "WHERE m.namespace = ? AND m.operation = 'nyx-merge' AND m.field = 'status' "
+            "AND m.new_value = 'archived' AND EXISTS (SELECT 1 FROM memory_history u "
+            "WHERE u.namespace = m.namespace AND u.operation = 'undo:' || m.op_id)",
+            (namespace,)).fetchall():
+        ops[op_id].add(mid)
+    return {(a, b) for members in ops.values() for a in members for b in members if a < b}
+
+
 def find_clusters(ids, sim_matrix, threshold, mem_by_id, max_clusters=50,
-                  enforce_project_boundary=True, candidacy=None, top_k=None):
+                  enforce_project_boundary=True, candidacy=None, top_k=None,
+                  excluded_pairs=frozenset()):
     """Complete-linkage agglomerative clustering.
 
     candidacy 'mutual-topk' (default) builds pair candidacy from mutual
@@ -346,11 +435,16 @@ def find_clusters(ids, sim_matrix, threshold, mem_by_id, max_clusters=50,
             if sim_matrix[i][j] >= threshold:
                 if mutual is not None and not mutual[i][j]:
                     continue
+                if (ids[i], ids[j]) in excluded_pairs:
+                    continue
                 if enforce_project_boundary and mem_by_id:
                     pi = mem_by_id.get(ids[i], {}).get("project")
                     pj = mem_by_id.get(ids[j], {}).get("project")
                     if pi != pj:
                         continue
+                if mem_by_id and (_validity_window(mem_by_id.get(ids[i], {}))
+                                  != _validity_window(mem_by_id.get(ids[j], {}))):
+                    continue
                 adj[i][j] = adj[j][i] = True
 
     # Greedy complete-linkage clique finding
@@ -393,6 +487,67 @@ def find_clusters(ids, sim_matrix, threshold, mem_by_id, max_clusters=50,
 
     clusters = sorted(clusters, key=lambda c: c[0])
     return clusters[:max_clusters]
+
+
+_NUMBER_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d+(?:[.,:]\d+)*")
+_LABELLED_NUMBER_RE = re.compile(
+    r"([^\W\d_]{2,})[\s:=]+(\d{4}-\d{2}-\d{2}|\d+(?:[.,:]\d+)*)")
+# A capitalised word that does not open a sentence, line or CML prefix.
+_NAME_RE = re.compile(r"(?<=[^\W_] )[^\W\d_a-z][^\W\d_]{2,}|(?<=, )[^\W\d_a-z][^\W\d_]{2,}")
+_POLARITY_RE = re.compile(
+    r"\b(?:not|never|no|none|without|cannot|only|always|must|inte|aldrig|ej|ingen|inget|inga|"
+    r"utan|endast|alltid|måste)\b|n't\b|[✗∅]", re.IGNORECASE)
+_CONTENT_WORD_RE = re.compile(r"[^\W\d_]{4,}")
+_MERGE_MIN_WORD_COVERAGE = 0.6
+
+
+def _merge_reply_problem(reply, a, b, prompt_body):
+    """Why an LLM merge reply cannot replace its two sources, or None.
+
+    Numbers, names and words that turn a statement around (never, only,
+    always) must all be in the reply, none may be new, a number may not move
+    to another label, and most of the sources' words must be there. The check
+    is lexical: it does not prove the merge right, and it refuses some good
+    ones. A refused reply costs length only, the caller concatenates."""
+    def numbers(text):
+        return set(_NUMBER_RE.findall(text))
+
+    def names(text):
+        return {n.lower() for n in _NAME_RE.findall(text)}
+
+    def words(text):
+        return set(re.findall(r"[^\W\d_]+", text.lower()))
+
+    def polarity(text):
+        return {p.lower() for p in _POLARITY_RE.findall(text)}
+
+    sources = f"{a}\n{b}"
+    lost = sorted(numbers(sources) - numbers(reply)) + sorted(names(sources) - words(reply))
+    if lost:
+        return f"dropped {lost[:5]}"
+    added = (sorted(numbers(reply) - numbers(prompt_body))
+             + sorted(names(reply) - words(prompt_body)))
+    if added:
+        return f"added {added[:5]}"
+    if polarity(sources) != polarity(reply):
+        return f"changed {sorted(polarity(sources) ^ polarity(reply))[:5]}"
+
+    def labelled(text):
+        out = defaultdict(set)
+        for label, number in _LABELLED_NUMBER_RE.findall(text.lower()):
+            out[label].add(number)
+        return out
+
+    was, now = labelled(sources), labelled(reply)
+    moved = sorted(label for label in now if label in was and not now[label] <= was[label])
+    if moved:
+        return f"changed the number after {moved[:5]}"
+    known = {w.lower() for w in _CONTENT_WORD_RE.findall(sources)}
+    if known:
+        coverage = len(known & {w.lower() for w in _CONTENT_WORD_RE.findall(reply)}) / len(known)
+        if coverage < _MERGE_MIN_WORD_COVERAGE:
+            return f"covers {coverage:.0%} of the sources' words"
+    return None
 
 
 def merge_cluster(cluster_ids, mem_by_id):
@@ -464,6 +619,12 @@ def merge_cluster(cluster_ids, mem_by_id):
             if merged:
                 merged = re.sub(r"^```\w*\n?", "", merged)
                 merged = re.sub(r"\n?```$", "", merged).strip()
+                problem = _merge_reply_problem(merged, a["content"], b["content"], body)
+                if problem:
+                    log(f"  Warning: LLM merge reply rejected for L{level} pair "
+                        f"(sources={a['source_ids']} + {b['source_ids']}): {problem}; "
+                        "falling back to raw concatenation")
+                    merged = a["content"] + "\n---\n" + b["content"]
             else:
                 # LLM call failed (returned None/empty). Fall back to raw
                 # concatenation so nothing is lost, but LOG IT so debugging
@@ -511,6 +672,13 @@ def _tag_supported(tag, content_lower):
     return bool(terms) and all(t in content_lower for t in terms)
 
 
+def _is_protective_tag(tag):
+    """Tags that restrict what may happen to a memory. Losing one in a merge
+    makes the merged memory less protected than its source was."""
+    low = tag.lower()
+    return "private" in low or "evergreen" in low
+
+
 def filter_chunk_tags(chunk, all_tags, universal, budget=TAG_BUDGET):
     """The tags one merged memory (or split sibling) may carry.
 
@@ -518,6 +686,8 @@ def filter_chunk_tags(chunk, all_tags, universal, budget=TAG_BUDGET):
     source in the cluster carried it (a universal tag describes the whole
     cluster -- STRICTLY-PRIVATE, project markers -- and content-support alone
     would strip those, which for privacy markers is a regression, not tidying).
+    A protective tag (private, evergreen) on ANY source always survives, the
+    budget included.
     A union without this rule is the tag amplifier: merge N memories, split
     into k siblings, and every sibling claims all N topics while holding 1/k
     of the content -- compounding each cycle as unions merge with unions.
@@ -527,52 +697,100 @@ def filter_chunk_tags(chunk, all_tags, universal, budget=TAG_BUDGET):
     """
     content_lower = chunk.lower()
     kept = {t for t in all_tags
-            if t in universal or _tag_supported(t, content_lower)}
+            if t in universal or _is_protective_tag(t) or _tag_supported(t, content_lower)}
     out, used = [], 0
-    for t in sorted(kept, key=lambda t: (t not in universal, t)):
+    for t in sorted(kept, key=lambda t: (not _is_protective_tag(t), t not in universal, t)):
         cost = len(t) + (1 if out else 0)
-        if used + cost > budget:
+        if used + cost > budget and not _is_protective_tag(t):
             break
         out.append(t)
         used += cost
     return sorted(out)
 
 
-def apply_merge(conn, cluster_ids, merged_content, mem_by_id):
-    """Store merged memory, archive originals. Returns new memory ID."""
-    projects = [mem_by_id[mid]["project"] for mid in cluster_ids]
+def _merge_refusal(sources):
+    """Why these memories may not be merged, or None. The phase-2 candidate
+    selection applies the same rules; this is the last check before a write."""
+    if len({m.get("namespace") for m in sources}) > 1:
+        return "sources from different namespaces"
+    if any(m.get("status", "active") != "active" for m in sources):
+        return "a source is no longer active"
+    if any(not _is_current(m) for m in sources):
+        return "a source is expired or not yet valid"
+    if len({_validity_window(m) for m in sources}) > 1:
+        return "sources have different validity windows"
+    return None
+
+
+def _repoint_links(conn, cluster_ids, new_id):
+    """Move the sources' links to the merged memory.
+
+    Links inside the cluster have nothing left to connect, and a
+    contradiction-cleared verdict was given on a source's text, not on the
+    merged one, so neither is carried over. Lineage relations also stay on the
+    archived source as the audit trail. Returns (before, after), the links as
+    [source, target, relation, strength], for memory_history."""
+    before, after = [], []
+    members = set(cluster_ids)
+    for mid in cluster_ids:
+        rows = [list(r) for r in conn.execute(
+            "SELECT source_id, target_id, relation_type, strength FROM memory_links "
+            "WHERE source_id = ? OR target_id = ?", (mid, mid)).fetchall()]
+        before += [r for r in rows if r not in before]
+        for source, target, relation, strength in rows:
+            other = target if source == mid else source
+            if other in members or relation == "contradiction-cleared":
+                continue
+            ends = (new_id, target) if source == mid else (source, new_id)
+            after.append([*ends, relation, strength])
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_links "
+                "(source_id, target_id, relation_type, strength) VALUES (?, ?, ?, ?)",
+                (*ends, relation, strength))
+            if relation in LINEAGE_RELATIONS:
+                after.append([source, target, relation, strength])
+            else:
+                conn.execute(
+                    "DELETE FROM memory_links WHERE source_id = ? AND target_id = ? "
+                    "AND relation_type = ?", (source, target, relation))
+    return before, after
+
+
+def apply_merge(conn, cluster_ids, merged_content, mem_by_id, namespace=None):
+    """Store merged memory, archive originals. Returns new memory ID, or None
+    when nothing was written.
+
+    All-or-nothing: the merged rows, their vectors, the archived sources with
+    their vectors, the links, the lineage row and the memory_history rows
+    commit together, and any error rolls all of it back. The sources are
+    re-read inside the write transaction; if one changed since the caller's
+    snapshot the merge is skipped. `mnemos undo OP_ID` reverses a merge.
+    """
+    sources = [mem_by_id[mid] for mid in cluster_ids]
+    projects = [m["project"] for m in sources]
     project = max(set(projects), key=projects.count)
 
-    src_tag_sets = []
-    for mid in cluster_ids:
-        tags = mem_by_id[mid].get("tags", "") or ""
-        src_tag_sets.append({t.strip() for t in tags.split(",") if t.strip()})
+    src_tag_sets = [{t.strip() for t in (m.get("tags") or "").split(",") if t.strip()}
+                    for m in sources]
     all_tags = set().union(*src_tag_sets) if src_tag_sets else set()
     universal = set.intersection(*src_tag_sets) if src_tag_sets else set()
 
-    max_importance = max(mem_by_id[mid].get("importance", 5) for mid in cluster_ids)
-    inherit_lock = 1 if any(mem_by_id[mid].get("consolidation_lock") for mid in cluster_ids) else 0
-    inherit_verified = 1 if any(mem_by_id[mid].get("verified") for mid in cluster_ids) else 0
+    max_importance = max(m.get("importance", 5) for m in sources)
+    inherit_lock = 1 if any(m.get("consolidation_lock") for m in sources) else 0
+    # One unverified line would ride into a verified memory otherwise.
+    inherit_verified = 1 if all(m.get("verified") for m in sources) else 0
+    subcategories = {m.get("subcategory") or None for m in sources}
+    subcategory = subcategories.pop() if len(subcategories) == 1 else None
+    valid_from, valid_until = _validity_window(sources[0])
 
-    types = [mem_by_id[mid].get("type") or "fact" for mid in cluster_ids]
+    types = [m.get("type") or "fact" for m in sources]
     non_fact = [t for t in types if t != "fact"]
     inherit_type = non_fact[0] if non_fact else "fact"
 
-    confirmed_dates = [mem_by_id[mid].get("last_confirmed") for mid in cluster_ids
-                       if mem_by_id[mid].get("last_confirmed")]
+    confirmed_dates = [m.get("last_confirmed") for m in sources if m.get("last_confirmed")]
     inherit_confirmed = max(confirmed_dates) if confirmed_dates else None
 
-    # Atomic merge: INSERT new memory + UPDATE archive sources + INSERT
-    # embedding all go in one transaction. If embedding fails we ROLLBACK
-    # the whole thing so the DB never contains an unembeddable merged
-    # memory without its sources; previously we committed the merge
-    # first, then tried to embed, and a failure there left orphans that
-    # only `doctor --migrate` could later notice. One-transaction keeps
-    # the invariant that every active memory has an embedding in the
-    # same write window.
     try:
-        conn.execute("BEGIN")
-
         # Size-guard (v10.8.0): never emit an oversized merged memory. Split
         # losslessly into atomic siblings (no LLM, no fact loss); the primary
         # (first) id is returned so the caller's lineage contract is unchanged,
@@ -589,68 +807,89 @@ def apply_merge(conn, cluster_ids, merged_content, mem_by_id):
             if len(cand) > 1 and split_is_lossless(merged_content, cand):
                 chunks = cand
 
-        new_ids = []
+        # Embedded before the transaction opens, so the write lock is not
+        # held across a model load.
         n = len(chunks)
+        prepared = []
         for i, ch in enumerate(chunks):
             # Each chunk carries only the tags its own content supports plus
-            # the cluster-universal ones -- never the raw union (see
-            # filter_chunk_tags for what the union did to field stores).
+            # the cluster-universal and protective ones -- never the raw union
+            # (see filter_chunk_tags for what the union did to field stores).
             kept = filter_chunk_tags(ch, all_tags, universal)
             if "consolidated" not in kept:
                 kept.append("consolidated")
-            tag_str = ",".join(kept)
-            ctags = tag_str if n == 1 else f"{tag_str},split-part:{i + 1}/{n}"
-            conn.execute(
-                "INSERT INTO memories (namespace, project, content, tags, importance, type, verified, "
-                "consolidation_lock, layer, last_confirmed) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'semantic', ?)",
-                (_active_namespace(), project, ch, ctags, max_importance,
-                 inherit_type, inherit_verified, inherit_lock, inherit_confirmed),
-            )
-            cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            new_ids.append(cid)
-
-            # Embed each child inside the same transaction. A failure bubbles
-            # out and the outer except ROLLBACKs the whole merge.
+            ctags = ",".join(kept)
+            if n > 1:
+                ctags += f",split-part:{i + 1}/{n}"
             text = prep_memory_text(project, ch, ctags,
                                     mem_type=inherit_type, layer="semantic")
             emb = fastembed_embed([text])
             if not (emb and emb[0]):
                 raise RuntimeError("fastembed returned empty embedding")
-            store_embeddings(conn, [(
-                "memory", cid, text_hash(text), emb[0]
-            )], model=embed_model_id())
+            prepared.append((ch, ctags, text_hash(text), emb[0]))
 
-        new_id = new_ids[0]
+        op_id = new_op_id()
+        with _write_tx(conn):
+            rows = [_read_row(conn, mid) for mid in cluster_ids]
+            stale = [mid for mid, row in zip(cluster_ids, rows)
+                     if _changed_since(row, mem_by_id[mid])]
+            if stale:
+                raise _Skipped(f"{stale} changed since they were read")
+            refusal = _merge_refusal(rows)
+            if refusal:
+                raise _Skipped(refusal)
+            ns = rows[0]["namespace"]
+            if namespace is not None and ns != namespace:
+                raise _Skipped(f"sources are not in namespace {namespace!r}")
 
-        # Chain split siblings so the cluster is walkable (no-op when n == 1).
-        for a, b in zip(new_ids, new_ids[1:]):
+            new_ids = []
+            for ch, ctags, thash, emb in prepared:
+                cid = conn.execute(
+                    "INSERT INTO memories (namespace, project, content, tags, importance, type, "
+                    "verified, consolidation_lock, layer, last_confirmed, subcategory, "
+                    "valid_from, valid_until) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'semantic', ?, ?, ?, ?)",
+                    (ns, project, ch, ctags, max_importance, inherit_type, inherit_verified,
+                     inherit_lock, inherit_confirmed, subcategory, valid_from, valid_until),
+                ).lastrowid
+                new_ids.append(cid)
+                store_embeddings(conn, [("memory", cid, thash, emb)],
+                                 model=embed_model_id())
+                # Undoing a merge archives its product instead of deleting it.
+                record_history_conn(conn, op_id, "nyx-merge", ns, cid,
+                                    {"status": ("archived", "active")})
+            new_id = new_ids[0]
+
+            # Chain split siblings so the cluster is walkable (no-op when n == 1).
+            for a, b in zip(new_ids, new_ids[1:]):
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_links (source_id, target_id, relation_type, strength) "
+                    "VALUES (?, ?, 'related', 0.6)",
+                    (a, b),
+                )
+
+            before, after = _repoint_links(conn, cluster_ids, new_id)
+            record_history_conn(conn, op_id, "nyx-merge", ns, new_id,
+                                {"links": (json.dumps(before), json.dumps(after))})
+            for mid in cluster_ids:
+                archive_memory(conn, mid, tag_suffix=f"merged-into-{new_id}",
+                               history=(op_id, "nyx-merge"))
+
+            # Lineage row: get_merged_sources / search(expand_merged=True) read
+            # exclusively from nyx_insights, so without this the primary merge
+            # path produced super-memories with permanently empty merged_from
+            # (tags alone are invisible to the lineage join).
             conn.execute(
-                "INSERT OR IGNORE INTO memory_links (source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'related', 0.6)",
-                (a, b),
+                "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, consolidation_type) "
+                "VALUES (?, ?, 'merge', 'aggregation')",
+                (new_id, ",".join(str(i) for i in cluster_ids)),
             )
-
-        for mid in cluster_ids:
-            archive_memory(conn, mid, tag_suffix=f"merged-into-{new_id}")
-
-        # Lineage row: get_merged_sources / search(expand_merged=True) read
-        # exclusively from nyx_insights, so without this the primary merge
-        # path produced super-memories with permanently empty merged_from
-        # (tags alone are invisible to the lineage join).
-        conn.execute(
-            "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, consolidation_type) "
-            "VALUES (?, ?, 'merge', 'aggregation')",
-            (new_id, ",".join(str(i) for i in cluster_ids)),
-        )
-
-        conn.commit()
+        log(f"  Merge recorded, reverse with: mnemos undo {op_id}")
         return new_id
+    except _Skipped as e:
+        log(f"  Merge skipped for cluster {cluster_ids}: {e}")
+        return None
     except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
         log(f"Warning: merge aborted for cluster {cluster_ids}: {e}. "
             f"No changes committed (transaction rolled back).")
         return None
@@ -704,7 +943,8 @@ def load_memory_meta(conn, project=None, namespace=None):
 # Phase 2: Dedup Merge (two-tier)
 # =============================================================================
 
-def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False):
+def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False,
+                namespace=None):
     """Phase 2 dedup. Mechanical engine (v10.17.0 default): mutual-topk
     candidacy, NLI admission gate, line-union merge, no LLM. Legacy llm
     engine keeps the 10.16 two-tier generative path unchanged.
@@ -720,11 +960,14 @@ def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False):
     engine = os.environ.get("MNEMOS_MERGE_ENGINE", MERGE_ENGINE_DEFAULT).lower()
     max_clusters = SURGE_MAX_CALLS if is_surge else NORMAL_MAX_CALLS
 
+    undone = undone_merge_pairs(conn, namespace or _namespace_of(mem_by_id))
+
     # Tier 1A: Tight dedup
     log(f"Phase 2A: Tight dedup (engine={engine})...")
     ids, sim_matrix = cosine_similarity_matrix(mergeable_embeddings)
     tight_clusters = find_clusters(ids, sim_matrix, TIGHT_THRESHOLD,
-                                   mem_by_id, max_clusters=max_clusters)
+                                   mem_by_id, max_clusters=max_clusters,
+                                   excluded_pairs=undone)
     stats["tight_found"] = len(tight_clusters)
 
     if tight_clusters:
@@ -754,7 +997,8 @@ def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False):
                 else:
                     merged = merge_cluster(admitted, mem_by_id)
                 if merged:
-                    new_id = apply_merge(conn, admitted, merged, mem_by_id)
+                    new_id = apply_merge(conn, admitted, merged, mem_by_id,
+                                         namespace=namespace)
                     if new_id is not None:
                         log(f"  Merged → #{new_id}, archived {admitted}")
                         stats["tight_merged"] += 1
@@ -779,7 +1023,8 @@ def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False):
         ids, sim_matrix = cosine_similarity_matrix(mergeable_embeddings)
         remaining = max(0, max_clusters - stats["tight_merged"])
         topic_clusters = find_clusters(ids, sim_matrix, TOPIC_THRESHOLD,
-                                       mem_by_id, max_clusters=remaining)
+                                       mem_by_id, max_clusters=remaining,
+                                       excluded_pairs=undone)
         stats["topic_found"] = len(topic_clusters)
 
         if topic_clusters:
@@ -789,7 +1034,8 @@ def phase_dedup(conn, mergeable_embeddings, mem_by_id, is_surge, execute=False):
                 if execute:
                     merged = merge_cluster(cluster, mem_by_id)
                     if merged:
-                        new_id = apply_merge(conn, cluster, merged, mem_by_id)
+                        new_id = apply_merge(conn, cluster, merged, mem_by_id,
+                                             namespace=namespace)
                         if new_id is not None:
                             log(f"  Merged → #{new_id}, archived {cluster}")
                             stats["topic_merged"] += 1
@@ -817,7 +1063,7 @@ def _log_cluster(cluster, mem_by_id, num):
 # Phase 3: Thematic Weaving
 # =============================================================================
 
-def store_bridge_insight(conn, mid_a, mid_b, insight):
+def store_bridge_insight(conn, mid_a, mid_b, insight, namespace=None):
     """Persist a Phase-3 bridge insight as an active memory WITH its vector.
 
     Bridges used to be inserted content-only: active, FTS-indexed via
@@ -838,7 +1084,7 @@ def store_bridge_insight(conn, mid_a, mid_b, insight):
         "INSERT INTO memories (namespace, project, content, tags, importance, "
         "type, layer, consolidation_lock) "
         "VALUES (?, 'personal', ?, ?, 5, 'learning', 'episodic', 1)",
-        (_active_namespace(), content, tag_str),
+        (namespace or _active_namespace(), content, tag_str),
     )
     cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     try:
@@ -855,7 +1101,8 @@ def store_bridge_insight(conn, mid_a, mid_b, insight):
     return cid
 
 
-def phase_weave(conn, all_embeddings, mem_by_id, is_surge, execute=False):
+def phase_weave(conn, all_embeddings, mem_by_id, is_surge, execute=False,
+                namespace=None):
     """Find cross-category connections. Returns stats dict."""
     stats = {"pairs_evaluated": 0, "links_created": 0, "insights_stored": 0}
 
@@ -863,6 +1110,7 @@ def phase_weave(conn, all_embeddings, mem_by_id, is_surge, execute=False):
         log("Phase 3: Not enough memories for cross-category weaving")
         return stats
 
+    namespace = namespace or _namespace_of(mem_by_id)
     log("Phase 3: Thematic weaving (cross-category connections)...")
 
     # Filter out nyx-generated memories. only weave original content
@@ -1030,7 +1278,8 @@ def phase_weave(conn, all_embeddings, mem_by_id, is_surge, execute=False):
                     log(f"    → Insight redundant (entailed by a source), "
                         "link kept, memory skipped")
                 else:
-                    store_bridge_insight(conn, mid_a, mid_b, insight)
+                    store_bridge_insight(conn, mid_a, mid_b, insight,
+                                         namespace=namespace)
                     stats["insights_stored"] += 1
                     log(f"    → Insight stored: {insight[:80]}")
 
@@ -1137,7 +1386,7 @@ def select_contradict_candidates(ids, sim_matrix, mem_by_id, mode="cosine",
 
 
 def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
-                     execute=False, judge="llm"):
+                     execute=False, judge="llm", namespace=None):
     """Detect decisions that evolved, reversed, or conflict.
 
     judge='llm' classifies candidates immediately (10.16 behavior) and
@@ -1147,7 +1396,11 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
     them up. Returns stats dict.
     """
     stats = {"candidates": 0, "superseded": 0, "evolved": 0,
-             "contradicts": 0, "compatible": 0, "unrelated": 0, "queued": 0}
+             "contradicts": 0, "compatible": 0, "unrelated": 0, "queued": 0,
+             "superseded_skipped": 0, "evolved_skipped": 0, "judged": 0,
+             "judge_failures": 0, "parse_failures": 0, "stale_skipped": 0,
+             "apply_failures": 0}
+    namespace = namespace or _namespace_of(mem_by_id)
 
     if len(mergeable_embeddings) < 2:
         log("Phase 4: Not enough memories for contradiction scan")
@@ -1328,16 +1581,20 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
         return stats
 
     # judge == 'llm': consume any queued candidates from earlier keyless
-    # runs first, then fresh candidates. Queued links are deleted after
-    # judging (replaced by the verdict link) or when a member is gone.
+    # runs first, then fresh candidates. A queued link is deleted together
+    # with the write of its verdict, or here when a member is archived; an
+    # LLM outage leaves the queue as it was.
     queued_pairs = []
     try:
         rows = conn.execute(
-            "SELECT source_id, target_id, strength FROM memory_links "
-            "WHERE relation_type = 'contradiction-candidate'"
+            "SELECT l.source_id, l.target_id, l.strength, "
+            "a.status = 'active' AND b.status = 'active' FROM memory_links l "
+            "JOIN memories a ON a.id = l.source_id JOIN memories b ON b.id = l.target_id "
+            "WHERE l.relation_type = 'contradiction-candidate' "
+            "AND a.namespace = ? AND b.namespace = ?", (namespace, namespace)
         ).fetchall()
-        for s, t, strength in rows:
-            if execute:
+        for s, t, strength, alive in rows:
+            if execute and not alive:
                 conn.execute(
                     "DELETE FROM memory_links WHERE relation_type = "
                     "'contradiction-candidate' AND source_id = ? AND target_id = ?",
@@ -1419,144 +1676,164 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
             phase="CONTRADICT",
         )
 
+        # No verdict writes nothing: a queued pair stays queued and a fresh
+        # one is nominated again by the next run.
         if not result:
+            stats["judge_failures"] += 1
+            log(f"    No reply from the judge for #{older_id} x #{newer_id}; pair left for a later run")
+            continue
+        classification, explanation = _parse_contradict(result)
+        if classification is None:
+            stats["parse_failures"] += 1
+            log(f"    Unparseable judge reply for #{older_id} x #{newer_id}; pair left for a later run")
             continue
 
-        classification, explanation = _parse_contradict(result)
-        conn.execute(
-            "INSERT INTO contradict_audit "
-            "(source_id, target_id, cosine, verdict) VALUES (?, ?, ?, ?)",
-            (mid_a, mid_b, float(cos), classification),
-        )
-
-
-        if classification == "SUPERSEDED":
-            # Blast-radius guard: the classifier's verdict is derived from
-            # memory content interpolated into the prompt, i.e. from data the
-            # project's own rules treat as untrusted. A steered verdict must
-            # not be able to archive load-bearing memories, so verified and
-            # importance>=9 memories get the link recorded but keep their
-            # status; a human or the owning agent decides.
-            if older.get("verified") or older.get("importance", 5) >= 9:
+        try:
+            with _write_tx(conn):
+                stale = [mid for mid in (older_id, newer_id)
+                         if _changed_since(_read_row(conn, mid), mem_by_id[mid])]
+                if stale:
+                    raise _Skipped(f"{stale} changed since they were read")
+                outcome, message = _apply_verdict(conn, classification, explanation,
+                                                  older, older_id, newer_id)
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_links "
-                    "(source_id, target_id, relation_type, strength) "
-                    "VALUES (?, ?, 'superseded_by', 0.9)",
-                    (older_id, newer_id),
+                    "INSERT INTO contradict_audit "
+                    "(source_id, target_id, cosine, verdict) VALUES (?, ?, ?, ?)",
+                    (mid_a, mid_b, float(cos), classification),
                 )
-                conn.commit()
-                stats["superseded_skipped"] = stats.get("superseded_skipped", 0) + 1
-                log(f"    → SUPERSEDED verdict on #{older_id} NOT applied "
-                    "(verified/high-importance guard); link recorded only")
-                continue
-            # Archive the older memory, link to newer
-            archive_memory(conn, older_id, tag_suffix=f"superseded-by-{newer_id}")
-            conn.execute(
-                "INSERT OR IGNORE INTO memory_links "
-                "(source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'superseded_by', 0.9)",
-                (older_id, newer_id),
-            )
-            conn.commit()
-            stats["superseded"] += 1
-            log(f"    → SUPERSEDED: #{older_id} archived, linked to #{newer_id}")
-
-        elif classification == "EVOLVED":
-            # Mark the older memory's valid_until so `valid_only=True`
-            # searches exclude it; the newer memory supersedes it
-            # temporally. Without this, both stay active and ranking
-            # treats them as equally current. Use today's date as a
-            # best-effort approximation; the LLM classification was
-            # based on the temporal argument in their texts.
-            conn.execute(
-                "UPDATE memories SET valid_until = date('now','localtime'), "
-                "updated_at = datetime('now','localtime') "
-                "WHERE id = ? AND (valid_until IS NULL OR valid_until > date('now','localtime'))",
-                (older_id,),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO memory_links "
-                "(source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'evolves', 0.7)",
-                (older_id, newer_id),
-            )
-            conn.commit()
-            stats["evolved"] += 1
-            log(f"    → EVOLVED: {explanation[:60]}")
-
-        elif classification == "CONTRADICTS":
-            conn.execute(
-                "INSERT OR IGNORE INTO memory_links "
-                "(source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'contradicts', 0.8)",
-                (older_id, newer_id),
-            )
-            conn.commit()
-            stats["contradicts"] += 1
-            log(f"    → CONTRADICTS: {explanation[:60]}")
-
-        elif classification == "UNRELATED":
-            stats["unrelated"] += 1
-            # Exhaustive same-project candidacy necessarily feeds the judge
-            # pairs that share a project but not a subject. Tombstone as
-            # cleared so the pair never re-enters the finder/judge loop.
-            conn.execute(
-                "INSERT OR IGNORE INTO memory_links "
-                "(source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'contradiction-cleared', 0.1)",
-                (older_id, newer_id),
-            )
-            conn.commit()
-            print(f"    → Unrelated (cleared): {explanation[:60]}", flush=True)
-
+                conn.execute(
+                    "DELETE FROM memory_links WHERE relation_type = 'contradiction-candidate' "
+                    "AND ((source_id = ? AND target_id = ?) OR (source_id = ? AND target_id = ?))",
+                    (older_id, newer_id, newer_id, older_id),
+                )
+        except _Skipped as e:
+            stats["stale_skipped"] += 1
+            log(f"    {classification} verdict not applied: {e}")
+        except Exception as e:
+            stats["apply_failures"] += 1
+            log(f"    Warning: {classification} verdict on #{older_id} x #{newer_id} "
+                f"rolled back: {e}")
         else:
-            stats["compatible"] += 1
-            # Tombstone so the pair never re-enters the finder/judge loop
-            # (see the scan-memory filter in candidate selection).
-            conn.execute(
-                "INSERT OR IGNORE INTO memory_links "
-                "(source_id, target_id, relation_type, strength) "
-                "VALUES (?, ?, 'contradiction-cleared', 0.1)",
-                (older_id, newer_id),
-            )
-            conn.commit()
-            print(f"    → Compatible (cleared)", flush=True)
+            stats[outcome] += 1
+            stats["judged"] += 1
+            log(f"    → {message}")
+            mem_by_id[older_id] = {**older, **_read_row(conn, older_id)}
 
         time.sleep(0.5)
 
-    log(f"Phase 4 done: {stats['candidates']} evaluated. "
+    log(f"Phase 4 done: {stats['candidates']} candidates, {stats['judged']} judged. "
         f"{stats['superseded']} superseded, {stats['evolved']} evolved, "
         f"{stats['contradicts']} contradicts, {stats['compatible']} compatible, "
-        f"{stats['unrelated']} unrelated")
+        f"{stats['unrelated']} unrelated, "
+        f"{stats['superseded_skipped'] + stats['evolved_skipped']} not applied (protected)")
+    unresolved = {k: stats[k] for k in ("judge_failures", "parse_failures",
+                                        "stale_skipped", "apply_failures") if stats[k]}
+    if unresolved:
+        log(f"  WARNING: pairs without a stored verdict, left for a later run: {unresolved}")
     return stats
 
 
+def _apply_verdict(conn, classification, explanation, older, older_id, newer_id):
+    """Write one phase-4 verdict inside the caller's transaction. Returns
+    (stats key, log message)."""
+    def link(relation, strength):
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_links "
+            "(source_id, target_id, relation_type, strength) VALUES (?, ?, ?, ?)",
+            (older_id, newer_id, relation, strength))
+
+    if classification in ("SUPERSEDED", "EVOLVED"):
+        # Blast-radius guard: the verdict is derived from memory content
+        # interpolated into the prompt, i.e. from untrusted data. A steered
+        # verdict must not archive or expire a protected memory, so only the
+        # link is recorded and a human or the owning agent decides.
+        row = _read_row(conn, older_id)
+        guard = protection_reason(row) or protection_reason(older)
+        relation, strength = (("superseded_by", 0.9) if classification == "SUPERSEDED"
+                              else ("evolves", 0.7))
+        link(relation, strength)
+        key = classification.lower()
+        if guard:
+            return f"{key}_skipped", (f"{classification} verdict on #{older_id} NOT applied "
+                                      f"({guard} guard); link recorded only")
+        op_id = new_op_id()
+
+        def record_link(operation):
+            record_history_conn(conn, op_id, operation, row["namespace"], older_id, {
+                "links": ("[]", json.dumps([[older_id, newer_id, relation, strength]]))})
+
+        if classification == "SUPERSEDED":
+            record_link("nyx-superseded")
+            archive_memory(conn, older_id, tag_suffix=f"superseded-by-{newer_id}",
+                           history=(op_id, "nyx-superseded"))
+            return key, (f"SUPERSEDED: #{older_id} archived, linked to #{newer_id} "
+                         f"(mnemos undo {op_id})")
+        # valid_only searches exclude the older memory from here on. Today is
+        # a best-effort date; the verdict rests on the temporal argument in
+        # the two texts.
+        today = time.strftime("%Y-%m-%d")
+        if row["valid_until"] is None or row["valid_until"] > today:
+            conn.execute(
+                "UPDATE memories SET valid_until = ?, "
+                "updated_at = datetime('now','localtime') WHERE id = ?", (today, older_id))
+            record_history_conn(conn, op_id, "nyx-evolved", row["namespace"], older_id,
+                                {"valid_until": (row["valid_until"], today)})
+            record_link("nyx-evolved")
+            return key, f"EVOLVED: {explanation[:60]} (mnemos undo {op_id})"
+        return key, f"EVOLVED: {explanation[:60]} (#{older_id} had already expired)"
+
+    if classification == "CONTRADICTS":
+        link("contradicts", 0.8)
+        return "contradicts", f"CONTRADICTS: {explanation[:60]}"
+
+    # Tombstone so the pair never re-enters the finder/judge loop (see the
+    # scan-memory filter in candidate selection). Exhaustive same-project
+    # candidacy necessarily feeds the judge pairs that share a project but
+    # not a subject.
+    link("contradiction-cleared", 0.1)
+    return classification.lower(), f"{classification.capitalize()} (cleared): {explanation[:60]}"
+
+
+_VERDICTS = ("UNRELATED", "SUPERSEDED", "EVOLVED", "CONTRADICTS", "COMPATIBLE")
+_VERDICT_RE = re.compile(
+    r"^[\s*_`#>\"'\[(-]*(?:(?:CLASSIFICATION|VERDICT|ANSWER)[\s*_`]*:[\s*_`]*)?"
+    r"(" + "|".join(_VERDICTS) + r")\b(.*)", re.IGNORECASE | re.DOTALL)
+
+
+_RETRACTED_RE = re.compile(
+    r"[\s*_`]*(?:no|false|n/a|not applicable|does not apply)[\s*_`]*(?:[.,;:\n]|$)", re.IGNORECASE)
+_SECOND_VERDICT_RE = re.compile(
+    r"(?:^|[|\n])[\s*_`#>-]*(?:(?:CLASSIFICATION|VERDICT|ANSWER)[\s*_`]*:[\s*_`]*)?"
+    r"(?:" + "|".join(_VERDICTS) + r")[*_`]*\s*(?:[|:\n]|$)", re.IGNORECASE)
+
+
 def _parse_contradict(text):
-    """Parse classification|explanation from LLM response."""
-    text = text.strip()
-    valid = {"UNRELATED", "SUPERSEDED", "EVOLVED", "CONTRADICTS", "COMPATIBLE"}
+    """(classification, explanation) from a judge reply of the form
+    CLASSIFICATION|explanation, or (None, text) when it holds no verdict.
 
-    if "|" in text:
-        parts = text.split("|", 1)
-        cls = parts[0].strip().upper()
-        explanation = parts[1].strip() if len(parts) > 1 else ""
-        if cls in valid:
-            return cls, explanation
-
-    # Fallback: check first word
-    first_word = text.split()[0].strip().upper() if text else ""
-    if first_word in valid:
-        return first_word, text
-    return "COMPATIBLE", text
+    Markdown emphasis, a leading "Classification:" label and a colon as
+    separator are accepted. Nothing but emphasis may stand between the verdict
+    and its separator, and a reply that takes the verdict back ("SUPERSEDED:
+    no") or gives a second one is not a verdict."""
+    text = (text or "").strip()
+    m = _VERDICT_RE.match(text)
+    if not m:
+        return None, text
+    head, _sep, tail = re.match(r"([^|:\n]*)([|:\n]?)(.*)", m.group(2), re.DOTALL).groups()
+    if re.search(r"\w", head) or _RETRACTED_RE.match(tail) or _SECOND_VERDICT_RE.search(tail):
+        return None, text
+    explanation = (tail if _sep else head).strip(" \t\n*_`|:-.")
+    return m.group(1).upper(), explanation
 
 
 # =============================================================================
 # Phase 5: Insight Synthesis
 # =============================================================================
 
-def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False):
+def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False, namespace=None):
     """Generate novel cross-domain insights from memory corpus. Returns stats dict."""
     stats = {"packet_size": 0, "insights_generated": 0}
+    namespace = namespace or _namespace_of(mem_by_id)
 
     active = {mid: m for mid, m in mem_by_id.items() if m["status"] == "active"}
     if len(active) < 10:
@@ -1618,7 +1895,7 @@ def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False):
             "INSERT INTO memories (namespace, project, content, tags, importance, "
             "type, layer, consolidation_lock) "
             "VALUES (?, 'personal', ?, ?, 5, 'learning', 'semantic', 1)",
-            (_active_namespace(), insight, tag_str),
+            (namespace, insight, tag_str),
         )
         new_memory_id = cur.lastrowid
         # Link the new insight memory to the source packet via nyx_insights
@@ -1635,8 +1912,9 @@ def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False):
 
         # Embed new insights
         for row in conn.execute(
-            "SELECT id, content, tags FROM memories WHERE tags LIKE ? AND status='active'",
-            (f"%src:nyx-{time.strftime('%Y-%m-%d')}%",)
+            "SELECT id, content, tags FROM memories WHERE tags LIKE ? AND status='active' "
+            "AND namespace = ?",
+            (f"%src:nyx-{time.strftime('%Y-%m-%d')}%", namespace)
         ).fetchall():
             try:
                 text = prep_memory_text(

@@ -17,6 +17,8 @@ Guards, all of which fail toward keeping too much rather than losing facts:
 - exact-match fast path (no NLI cost for identical lines)
 - lexical prefilter: lines sharing no content words cannot be duplicates;
   a false skip costs compression, never information
+- a line pair longer than the NLI model reads (512 tokens) is never a
+  duplicate unless identical: the unseen tail may hold a unique fact
 - short lines (< MECH_MERGE_MIN_LINE_CHARS) dedup by exact match only
 - NLI unavailable: return None, the caller skips the cluster loudly
   (no silent fallback to the LLM in mechanical mode)

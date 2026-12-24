@@ -133,6 +133,9 @@ class QdrantStore(MnemosStore):
                 self._upsert_vector(mid, embedding, mem, text_hash=text_hash)
         return ok
 
+    def raise_importance(self, mid, importance):
+        return self._sqlite.raise_importance(mid, importance)
+
     def delete_memory(self, mid, hard=False):
         ok = self._sqlite.delete_memory(mid, hard=hard)
         if ok and hard:
