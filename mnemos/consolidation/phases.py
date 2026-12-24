@@ -23,7 +23,6 @@ import re
 import struct
 import time
 from collections import defaultdict
-from contextlib import contextmanager
 
 import numpy as np
 
@@ -57,7 +56,7 @@ from .mechanical import mechanical_merge_cluster
 from .. import nli
 from ..core import protection_reason
 from ..storage.sqlite_store import (
-    move_embedding_to_archive_conn, new_op_id, record_history_conn,
+    move_embedding_to_archive_conn, new_op_id, record_history_conn, write_tx as _write_tx,
 )
 
 # Relations that record what a memory became. They outlive the archiving of
@@ -80,21 +79,6 @@ def _namespace_of(mem_by_id):
 
 class _Skipped(Exception):
     """A consolidation write that must not happen; carries the reason."""
-
-
-@contextmanager
-def _write_tx(conn):
-    """One all-or-nothing consolidation write. The write lock is taken first,
-    so what is re-read inside cannot change before the commit."""
-    if conn.in_transaction:
-        raise RuntimeError("the connection already has an open transaction")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
 
 
 def _read_row(conn, mid):
@@ -1626,21 +1610,22 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
     # so the cosine that admitted a pair is lost the moment it is judged. Without
     # that pairing there is evidence for what the floor COSTS but none for where
     # it should SIT. Record both; behaviour is unchanged.
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS contradict_audit (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_id INTEGER NOT NULL,
-            target_id INTEGER NOT NULL,
-            cosine REAL NOT NULL,
-            verdict TEXT NOT NULL,
-            judged_at TEXT DEFAULT (datetime('now','localtime'))
+    if execute:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS contradict_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL,
+                target_id INTEGER NOT NULL,
+                cosine REAL NOT NULL,
+                verdict TEXT NOT NULL,
+                judged_at TEXT DEFAULT (datetime('now','localtime'))
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_contradict_audit_verdict "
+            "ON contradict_audit(verdict)"
         )
-    """)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_contradict_audit_verdict "
-        "ON contradict_audit(verdict)"
-    )
-    conn.commit()
+        conn.commit()
 
     for mid_a, mid_b, cos in candidates:
         mem_a = mem_by_id[mid_a]

@@ -91,13 +91,23 @@ active and the archived index in the same transaction, or embeds the memory
 when there is no vector to move. Vector and hybrid search with
 `status="archived"` or `"all"` read both indexes.
 
+### A duplicate verdict needs the whole text (10.47.1)
+
+At store time the NLI model, the reranker and the embedder each read a limited
+number of tokens. A pair with anything cut off is not a duplicate in that tier,
+whatever the score, unless the two texts are identical. The tokenizer of the
+loaded model decides, not a character count. When it cannot be asked, the
+memory is stored.
+
 ## Undo
 
 `update`, `bulk_rewrite`, series expiry, Nyx merges, Nyx verdicts and
 importance demotions write the previous values to `memory_history`; `mnemos
 undo OP_ID` puts them back. It refuses when a field changed since, or when a
-merged memory was edited after the merge, unless forced. A hard delete also
-removes the memory's history and retrieval-log rows and cannot be undone.
+merged memory was edited after the merge, unless forced. Undoing a series expiry
+also removes the `evolves` link that operation created (recorded since
+10.47.1). A hard delete also removes the memory's history and retrieval-log
+rows and cannot be undone.
 
 ## Access and confirmation
 

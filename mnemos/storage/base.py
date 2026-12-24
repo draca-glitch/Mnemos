@@ -464,6 +464,9 @@ class MnemosStore(ABC):
             "stale": 0, "unverified": 0, "coverage": 0.0,
         }
 
+    def abandon_transaction(self) -> None:
+        """Roll back whatever a failed step left open. No-op by default."""
+
     # --- Health check (used by doctor()) ---
 
     def health_check(self, namespace: str, migrate: bool = False) -> dict:

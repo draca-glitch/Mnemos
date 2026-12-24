@@ -225,6 +225,31 @@ def _clip(text):
     return text[:RERANK_MAX_CHARS]
 
 
+def _spell_out(text):
+    if not _needs_cml_map:
+        return text
+    from .embed import apply_cml_map
+    return apply_cml_map(text, _needs_cml_map)
+
+
+def sees_whole(query: str, text: str) -> bool:
+    """Whether the reranker reads both texts of the pair to their end.
+
+    Query and document share one window (RERANK_MAX_TOKENS, or the model's own
+    limit when that is 0). The tokenizer keeps what it cut in `overflowing`.
+    False when the tokenizer cannot be asked.
+    """
+    try:
+        tokenizer = _get_reranker().model.tokenizer
+        query, text = _spell_out(query), _spell_out(text)
+        return _clip(text) == text and not tokenizer.encode(query, text).overflowing
+    except Exception as e:
+        import sys
+        print(f"Mnemos: cannot ask the reranker's tokenizer for the text length ({e}); "
+              "its score will not declare duplicates", file=sys.stderr)
+        return False
+
+
 def rerank(query: str, documents: list) -> list:
     """Rerank documents by cross-encoder relevance to query.
 
@@ -235,16 +260,11 @@ def rerank(query: str, documents: list) -> list:
         return []
     try:
         model = _get_reranker()
-        prep = _clip
-        if _needs_cml_map:
-            from .embed import apply_cml_map
-            missing = _needs_cml_map
-            prep = lambda t: _clip(apply_cml_map(t, missing))
-            # The query gets the same treatment: a cross-encoder scores the
-            # PAIR, and a mapped document against an unmapped query would
-            # reintroduce the mismatch one level up.
-            query = apply_cml_map(query, missing)
-        texts = [prep(d.get("text", "")) for d in documents]
+        # The query gets the same treatment: a cross-encoder scores the
+        # PAIR, and a mapped document against an unmapped query would
+        # reintroduce the mismatch one level up.
+        query = _spell_out(query)
+        texts = [_clip(_spell_out(d.get("text", ""))) for d in documents]
         scores = list(model.rerank(query, texts, batch_size=RERANK_BATCH))
     except Exception as e:
         import sys

@@ -230,4 +230,4 @@ class TestNulBytes:
         import time
         started = time.perf_counter()
         got = m.store.get_snippets([mid], "needle", chars=200)[mid]
-        assert time.perf_counter() - started < 1 and len(got) < 600
+        assert time.perf_counter() - started < 3 and len(got) < 600

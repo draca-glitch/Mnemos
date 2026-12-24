@@ -88,7 +88,7 @@ Vectors live in a two-tier sqlite-vec layout:
 
 ### Store self-check: `mnemos doctor`
 
-`mnemos doctor` runs a read-only health check over the store and reports issues without mutating anything; `mnemos doctor --migrate` applies the safe, reversible repairs behind an automatic pre-migration backup (the backup path is returned so a caller can roll back). It verifies, in order:
+`mnemos doctor` runs a read-only health check over the store and reports issues without mutating anything; `mnemos doctor --migrate` applies the safe, reversible repairs behind an automatic pre-migration backup (the backup path is returned so a caller can roll back). Each repair is its own transaction; on a locked database the report names the lock and the step, and the run can be repeated (10.47.1). It verifies, in order:
 
 - **Integrity** (`PRAGMA quick_check`) first, before any read that assumes a sane btree, catching page/btree corruption from an unsafe copy of a live WAL-mode DB.
 - **Schema drift**: the required `memories` columns and the v10.2+ auxiliary tables (`retrieval_log`, `tool_usage`, `consolidation_log`, `nyx_state`); `--migrate` backfills via `init_schema`.
@@ -166,7 +166,7 @@ Candidates from all three signals are pooled and confirmed by a final scorer. Th
 The confirm tier has two modes:
 
 - **`MNEMOS_DEDUP_CONFIRM=nli` (recommended, v10.15+)**: bidirectional entailment through the NLI layer, a candidate blocks the store only when each side entails the other (min-direction P(entailment) >= `MNEMOS_NLI_DEDUP_THRESHOLD`, default 0.85). This asks the duplicate question directly and stops the reranker failure mode of blocking structurally-similar-but-distinct facts (bench: 1 false positive vs 16-21 false blocks for distance-based confirmation). When NLI says "not a duplicate" that verdict is final.
-- **Legacy (default)**: the pooled candidates are scored by the Jina cross-encoder (or raw vector distance when the reranker is disabled) and the top score is compared to the dedup threshold. Kept as the zero-extra-setup path.
+- **Legacy (default)**: the pooled candidates are scored by the Jina cross-encoder (or raw vector distance when the reranker is disabled) and the top score is compared to the dedup threshold. Kept as the zero-extra-setup path. A candidate is passed over when the model did not read both texts to the end (10.47.1), unless the texts are identical.
 
 ### Real-time contradiction detection on store
 
@@ -228,7 +228,7 @@ The opt-in `MNEMOS_MERGE_ENGINE=llm` restores the generative path. Clusters of s
 
 **What a merge guarantees (10.47.0).** The merged rows, their vectors, the archived sources, the links and the history rows commit in one transaction or not at all, and a source that changed since the cycle read it stops the merge. Expired and not-yet-valid memories are never merged, nor are memories with different validity windows; a shared window is copied. The result is `verified` only if every source was, keeps every tag that contains `private` or `evergreen` from any source, and keeps `subcategory` when all sources agree. Links of the sources move to the merged memory. `mnemos undo <op_id>` restores the sources with tags, links and vectors and archives the merged memory, and the same sources are not merged again.
 
-A line pair longer than the NLI model reads (512 tokens) counts as different unless identical, here and in the duplicate check at store time: the part the model does not see may hold a unique fact. A reply of the optional LLM engine is checked against its sources (numbers, names, negations, coverage) and replaced by plain concatenation when something is missing or new. That check is lexical and does not prove a merge right.
+A line pair longer than the NLI model reads (512 tokens) counts as different unless identical, here and in the duplicate check at store time: the part the model does not see may hold a unique fact. At store time the same holds for the reranker and for the vector distance (10.47.1). A reply of the optional LLM engine is checked against its sources (numbers, names, negations, coverage) and replaced by plain concatenation when something is missing or new. That check is lexical and does not prove a merge right.
 
 ### Phase 3. Weave
 

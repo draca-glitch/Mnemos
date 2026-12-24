@@ -6,6 +6,18 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.47.1] - 2026-12-24 (follow-ups to the audit fixes)
+
+### Fixed
+- **No duplicate verdict on a text the model saw cut off.** 10.47.0 guarded the NLI check only. The reranker reads both texts in one window (512 tokens, `MNEMOS_RERANK_MAX_TOKENS`), the embedder each text up to its own limit (512 tokens for e5 and bge), so two long memories with the same head could be called duplicates and the second was not stored. Both tiers now ask the model's own tokenizer whether anything was cut, and pass over such a candidate. Identical texts are duplicates at any length. More long near-duplicates are stored than before; consolidation merges them, and it never dropped a line on vectors or reranker scores.
+- **`mnemos doctor` on a locked database** says so in the report instead of ending in a traceback, and no step leaves a transaction open. The re-embed step did, and the timestamp conversion could stop halfway with a table renamed; it is one transaction now.
+- **A store whose schema step fails is not kept half open.** The next call opens it again. A lock during a column migration is raised instead of skipped, and the `retrieval_log.namespace` column is added together with its backfill.
+- **A consolidation dry run writes nothing.** It created `contradict_audit`, `nli_scan_cache` and an index. The connection is read-only (`PRAGMA query_only`) for the length of a dry run, so SQLite refuses what a phase would still try. Opening a store made by an older version still updates its schema.
+- **`mnemos undo` of a dated-series expiry removes the `evolves` link** that the operation created, and only that one: a link that was there before stays. Link and expiry commit together. Expiries made before this version did not record the link, so their undo leaves it.
+- **`memory_bulk_rewrite` with a NUL in the replacement**: rows that do not change once NUL is stripped no longer count against `max_affected`, and the preview shows the match instead of the start of the text.
+
+No schema change. Tests: `tests/test_v1047_1_followups.py`.
+
 ## [10.47.0] - 2026-12-24 (consolidation loses nothing and can be undone)
 
 BEHAVIOUR CHANGE: consolidation refuses more merges and verdicts than before,

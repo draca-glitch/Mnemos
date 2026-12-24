@@ -296,7 +296,7 @@ def run_nyx_cycle(
 
     Args:
         store: An SQLiteStore (or anything that wraps one, like QdrantStore)
-        execute: If False, dry run only
+        execute: If False, dry run only: nothing is written to the database
         phases: Set of phase numbers to run. Default {0,1,2,3,5}, add 4 for synthesis
         surge: Force surge mode (higher LLM call limits)
         project: Filter Phase 2 (Dedup) to this project
@@ -312,10 +312,20 @@ def run_nyx_cycle(
             "(SQLiteStore or QdrantStore)."
         )
 
-    namespace = getattr(store, "namespace", None)
     conn.row_factory = sqlite3.Row
-    _migrate_nyx_schema(conn)
+    if execute:
+        _migrate_nyx_schema(conn)
+        return _run_phases(store, conn, True, phases, surge, project)
+    # SQLite refuses any write a phase would still attempt.
+    conn.execute("PRAGMA query_only=ON")
+    try:
+        return _run_phases(store, conn, False, phases, surge, project)
+    finally:
+        conn.execute("PRAGMA query_only=OFF")
 
+
+def _run_phases(store, conn, execute, phases, surge, project):
+    namespace = getattr(store, "namespace", None)
     if phases is None:
         phases = {1, 2, 3, 4, 6}  # default: consolidation, no synthesis
 

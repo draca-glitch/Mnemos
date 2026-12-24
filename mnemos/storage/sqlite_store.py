@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import re
 import struct
@@ -69,6 +70,49 @@ def _summarize_quick_check(rows):
     if len(msgs) > 3:
         shown += f"; (+{len(msgs) - 3} more)"
     return False, shown
+
+
+def describe_db_error(e):
+    """The text of a database error for a report; a lock says what to do."""
+    code = getattr(e, "sqlite_errorcode", None)
+    locked = (code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) if code is not None
+              else "is locked" in str(e)) if isinstance(e, sqlite3.OperationalError) else False
+    if not locked:
+        return str(e)
+    return ("the database is locked by another process; what was already committed is kept, "
+            "the open change was rolled back. Run it again when the other process is done")
+
+
+@contextmanager
+def write_tx(conn):
+    """One all-or-nothing write. The write lock is taken first, so what is
+    re-read inside cannot change before the commit."""
+    if conn.in_transaction:
+        raise RuntimeError("the connection already has an open transaction")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+@contextmanager
+def _own_or_joined_tx(conn, commit):
+    """commit=False joins the caller's transaction and leaves its outcome to
+    the caller. commit=True ends it here, whether this opened it or not."""
+    if not commit:
+        yield conn
+        return
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def new_op_id():
@@ -122,10 +166,9 @@ def _store_archived_embedding_conn(conn, mid, embedding, text_hash=None,
                                    commit=True, model=None,
                                    source_key="memory"):
     """Insert or replace a memory's embedding in the tier-2 archived index."""
-    _put_tier_embedding_conn(conn, "archived", mid, _serialize_vec(embedding),
-                             text_hash, model, source_key)
-    if commit:
-        conn.commit()
+    with _own_or_joined_tx(conn, commit):
+        _put_tier_embedding_conn(conn, "archived", mid, _serialize_vec(embedding),
+                                 text_hash, model, source_key)
 
 
 def _move_embedding_conn(conn, mid, source_tier, target_tier, source_key="memory"):
@@ -388,7 +431,12 @@ class SQLiteStore(MnemosStore):
         # but write-vs-write still needs a timeout or one side's write throws.
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA cache_size=-200000")  # 200MB page cache
-        self.init_schema()
+        try:
+            self.init_schema()
+        except BaseException:
+            # A kept connection would be handed out next time without the schema.
+            self.close()
+            raise
         self._adopt_embed_config(self._conn)
         return self._conn
 
@@ -445,6 +493,10 @@ class SQLiteStore(MnemosStore):
 
     def raw_connection(self):
         return self._get_conn()
+
+    def abandon_transaction(self):
+        if self._conn is not None and self._conn.in_transaction:
+            self._conn.rollback()
 
     def close(self):
         if self._conn is not None:
@@ -624,7 +676,9 @@ class SQLiteStore(MnemosStore):
             if col not in existing_cols:
                 try:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {coldef}")
-                except Exception:
+                except Exception as e:
+                    if describe_db_error(e) != str(e):
+                        raise
                     # ALTER ADD COLUMN can fail on exotic cases (e.g. a
                     # NOT NULL DEFAULT on a table with a trigger); log
                     # and press on - the index below will throw with a
@@ -762,14 +816,15 @@ class SQLiteStore(MnemosStore):
         # every search is scoped to one namespace.
         rl_cols = {r[1] for r in conn.execute("PRAGMA table_info(retrieval_log)").fetchall()}
         if "namespace" not in rl_cols:
-            try:
-                conn.execute("ALTER TABLE retrieval_log ADD COLUMN namespace TEXT DEFAULT NULL")
-                conn.execute(
-                    "UPDATE retrieval_log SET namespace = "
-                    "(SELECT m.namespace FROM memories m WHERE m.id = retrieval_log.memory_id) "
-                    "WHERE namespace IS NULL")
-            except sqlite3.OperationalError:
-                pass  # another process added it first
+            # Together: a column without its backfill would never be filled.
+            with write_tx(conn):
+                if "namespace" not in {r[1] for r in conn.execute(
+                        "PRAGMA table_info(retrieval_log)").fetchall()}:
+                    conn.execute("ALTER TABLE retrieval_log ADD COLUMN namespace TEXT DEFAULT NULL")
+                    conn.execute(
+                        "UPDATE retrieval_log SET namespace = "
+                        "(SELECT m.namespace FROM memories m WHERE m.id = retrieval_log.memory_id) "
+                        "WHERE namespace IS NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_retrieval_retrieved_at ON retrieval_log(retrieved_at)")
         # Previous values of every field a tool call or a bulk rewrite
         # changed, keyed by operation, so one operation can be undone.
@@ -924,48 +979,9 @@ class SQLiteStore(MnemosStore):
         here, so content and vector land atomically.
         """
         from ..embed import embed_model_id
-        conn = self._get_conn()
-        join_col = self._get_vec_join_col()
-        # Remove existing if any
-        existing = conn.execute(
-            "SELECT id FROM embed_meta WHERE source_db = ? AND source_id = ?",
-            (self.SOURCE_KEY, mid),
-        ).fetchone()
-        if existing:
-            conn.execute(
-                f"DELETE FROM embed_vec WHERE {join_col} = ?",
-                (existing["id"],),
-            )
-            conn.execute(
-                "DELETE FROM embed_meta WHERE source_db = ? AND source_id = ?",
-                (self.SOURCE_KEY, mid),
-            )
-        if join_col == "id":
-            # Explicit-id schema: pre-insert into embed_meta, then use its
-            # auto-assigned id as the vec0 row id
-            cur = conn.execute(
-                "INSERT INTO embed_meta (source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?)",
-                (self.SOURCE_KEY, mid, text_hash, embed_model_id()),
-            )
-            meta_id = cur.lastrowid
-            conn.execute(
-                "INSERT INTO embed_vec(id, embedding) VALUES (?, ?)",
-                (meta_id, _serialize_vec(embedding)),
-            )
-        else:
-            # Implicit-rowid schema: insert vec first, use its rowid as the
-            # pre-declared id for embed_meta
-            cur = conn.execute(
-                "INSERT INTO embed_vec(embedding) VALUES (?)",
-                (_serialize_vec(embedding),),
-            )
-            vec_id = cur.lastrowid
-            conn.execute(
-                "INSERT INTO embed_meta (id, source_db, source_id, text_hash, model) VALUES (?, ?, ?, ?, ?)",
-                (vec_id, self.SOURCE_KEY, mid, text_hash, embed_model_id()),
-            )
-        if commit:
-            conn.commit()
+        with _own_or_joined_tx(self._get_conn(), commit) as conn:
+            _put_tier_embedding_conn(conn, "active", mid, _serialize_vec(embedding),
+                                     text_hash, embed_model_id(), self.SOURCE_KEY)
 
     def get_memory(self, mid: int, increment_access: bool = True) -> Optional[Memory]:
         conn = self._get_conn()
@@ -1104,8 +1120,8 @@ class SQLiteStore(MnemosStore):
 
         `links` ({memory_id: (remove, add)}, each a list of [source_id,
         target_id, relation, strength]) changes links in the same transaction
-        and records that under the memory; a link to a memory that is gone is
-        not put back.
+        and records under the memory the ones that did change; a link to a
+        memory that is gone is not put back.
 
         Each change is a dict: id, fields, optional embedding/text_hash, and
         optional `expect` (field -> value the row must still hold). A missing
@@ -1140,15 +1156,15 @@ class SQLiteStore(MnemosStore):
                                        change.get("text_hash"))
                 written += 1
             for mid, (remove, add) in (links or {}).items():
-                conn.executemany(
+                remove = [link for link in remove if conn.execute(
                     "DELETE FROM memory_links WHERE source_id = ? AND target_id = ? "
-                    "AND relation_type = ?", [link[:3] for link in remove])
-                conn.executemany(
+                    "AND relation_type = ?", link[:3]).rowcount]
+                add = [link for link in add if conn.execute(
                     "INSERT OR IGNORE INTO memory_links "
                     "(source_id, target_id, relation_type, strength) "
                     "SELECT ?, ?, ?, ? WHERE "
                     "(SELECT COUNT(*) FROM memories WHERE id IN (?, ?) AND namespace = ?) = 2",
-                    [(*link, link[0], link[1], self.namespace) for link in add])
+                    (*link, link[0], link[1], self.namespace)).rowcount]
                 record_history_conn(conn, op_id, operation, self.namespace, mid,
                                     {"links": (json.dumps(remove), json.dumps(add))})
             conn.commit()
@@ -2331,7 +2347,8 @@ class SQLiteStore(MnemosStore):
                     report["migrations_applied"].append(
                         f"Backfilled columns: {backfilled}")
             except Exception as e:
-                report["issues"].append(f"Column migration failed: {e}")
+                self.abandon_transaction()
+                report["issues"].append(f"Column migration failed: {describe_db_error(e)}")
 
         # --- Table migration ---
         if migrate and missing_tables:
@@ -2347,7 +2364,8 @@ class SQLiteStore(MnemosStore):
                     report["migrations_applied"].append(
                         f"Created aux tables: {created}")
             except Exception as e:
-                report["issues"].append(f"Table migration failed: {e}")
+                self.abandon_transaction()
+                report["issues"].append(f"Table migration failed: {describe_db_error(e)}")
 
         # --- FTS sanity ---
         legacy = self._legacy_fts_triggers(conn)
@@ -2359,7 +2377,7 @@ class SQLiteStore(MnemosStore):
             problem = self._fts_problem(conn)
             checked = True
         except sqlite3.OperationalError as e:
-            report["issues"].append(f"FTS check could not run: {e}")
+            report["issues"].append(f"FTS check could not run: {describe_db_error(e)}")
         if problem and migrate:
             try:
                 if "backup" not in report:
@@ -2371,9 +2389,8 @@ class SQLiteStore(MnemosStore):
                 if not problem:
                     report["migrations_applied"].append("Rebuilt FTS index")
             except Exception as e:
-                if conn.in_transaction:
-                    conn.rollback()
-                report["issues"].append(f"FTS rebuild failed: {e}")
+                self.abandon_transaction()
+                report["issues"].append(f"FTS rebuild failed: {describe_db_error(e)}")
         if problem:
             report["issues"].append(
                 f"FTS index out of sync with the memories table ({problem}); "
@@ -2578,28 +2595,28 @@ class SQLiteStore(MnemosStore):
                 dialect_tables, arch_orphans = [], []
 
         if dialect_tables and migrate:
-            for table in dialect_tables:
-                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_utc_old")
-                conn.execute(f"""
-                    CREATE TABLE {table} (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        source_db TEXT NOT NULL,
-                        source_id INTEGER NOT NULL,
-                        text_hash TEXT,
-                        model TEXT,
-                        embedded_at TEXT DEFAULT (datetime('now', 'localtime')),
-                        UNIQUE(source_db, source_id)
-                    )""")
-                conn.execute(
-                    f"INSERT INTO {table} (id, source_db, source_id, text_hash, model, embedded_at) "
-                    f"SELECT id, source_db, source_id, text_hash, model, "
-                    f"CASE WHEN embedded_at IS NULL THEN NULL "
-                    f"ELSE datetime(embedded_at, 'localtime') END "
-                    f"FROM {table}_utc_old")
-                conn.execute(f"DROP TABLE {table}_utc_old")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_meta_source "
-                         "ON embed_meta(source_db, source_id)")
-            conn.commit()
+            with write_tx(conn):
+                for table in dialect_tables:
+                    conn.execute(f"ALTER TABLE {table} RENAME TO {table}_utc_old")
+                    conn.execute(f"""
+                        CREATE TABLE {table} (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            source_db TEXT NOT NULL,
+                            source_id INTEGER NOT NULL,
+                            text_hash TEXT,
+                            model TEXT,
+                            embedded_at TEXT DEFAULT (datetime('now', 'localtime')),
+                            UNIQUE(source_db, source_id)
+                        )""")
+                    conn.execute(
+                        f"INSERT INTO {table} (id, source_db, source_id, text_hash, model, embedded_at) "
+                        f"SELECT id, source_db, source_id, text_hash, model, "
+                        f"CASE WHEN embedded_at IS NULL THEN NULL "
+                        f"ELSE datetime(embedded_at, 'localtime') END "
+                        f"FROM {table}_utc_old")
+                    conn.execute(f"DROP TABLE {table}_utc_old")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_meta_source "
+                             "ON embed_meta(source_db, source_id)")
             report["migrations_applied"].append(
                 f"Converted embedded_at to localtime and rebuilt with "
                 f"localtime default: {dialect_tables}")
@@ -2612,13 +2629,13 @@ class SQLiteStore(MnemosStore):
 
         if arch_orphans and migrate:
             arch_col = _arch_join_col(conn)
-            for row in arch_orphans:
-                conn.execute(
-                    f"DELETE FROM embed_vec_arch WHERE {arch_col} = ?",
-                    (row[0],))
-                conn.execute(
-                    "DELETE FROM embed_meta_arch WHERE id = ?", (row[0],))
-            conn.commit()
+            with write_tx(conn):
+                for row in arch_orphans:
+                    conn.execute(
+                        f"DELETE FROM embed_vec_arch WHERE {arch_col} = ?",
+                        (row[0],))
+                    conn.execute(
+                        "DELETE FROM embed_meta_arch WHERE id = ?", (row[0],))
             report["migrations_applied"].append(
                 f"Removed {len(arch_orphans)} orphan tier-2 embedding rows "
                 "(memories hard-deleted before v10.24.0 left them behind)")

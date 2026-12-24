@@ -436,6 +436,25 @@ def embed(texts, prefix="passage"):
     return out
 
 
+def sees_whole(*texts) -> bool:
+    """Whether the embedder reads each document text to its end.
+
+    The model's own tokenizer answers: it cuts at the limit the model was
+    published with (512 tokens for e5 and bge) and keeps the rest in
+    `overflowing`. A vector of a cut text says nothing about the tail. False
+    when the tokenizer cannot be asked.
+    """
+    try:
+        tokenizer = _get_model().model.tokenizer
+        prefix = _prefixes()[0]
+        return not any(tokenizer.encode(f"{prefix}{normalize_cml(t)}").overflowing
+                       for t in texts)
+    except Exception as e:
+        print(f"Mnemos: cannot ask the embedder's tokenizer for the text length ({e}); "
+              "the vector distance will not declare duplicates", file=sys.stderr)
+        return False
+
+
 def text_hash(text: str) -> str:
     """SHA256 hash of text, used to detect changes for re-embedding."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

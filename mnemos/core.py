@@ -29,9 +29,11 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from .storage.base import MnemosStore, Memory
-from .storage.sqlite_store import SQLiteStore, _summarize_quick_check, new_op_id as _new_op_id
-from .embed import embed, prep_memory_text, text_hash as embed_text_hash
-from .rerank import rerank, rrf_merge
+from .storage.sqlite_store import (
+    SQLiteStore, _summarize_quick_check, describe_db_error, new_op_id as _new_op_id)
+from .embed import (
+    embed, prep_memory_text, sees_whole as embedder_sees_whole, text_hash as embed_text_hash)
+from .rerank import rerank, rrf_merge, sees_whole as reranker_sees_whole
 from .query import fts_dedup
 from . import nli
 from .constants import (
@@ -69,6 +71,7 @@ try:
     rx = re.compile(req["pattern"])
     repl, max_rows, room = req["replacement"], req["max_rows"], req["max_output"]
     refs = repl.count("\\")
+    nul = chr(0)
     matched, changes = [], []
     over = None
     for mid, content in req["rows"]:
@@ -86,7 +89,7 @@ try:
             if size + len(repl) + refs * longest > room:
                 over = "output"
                 break
-            piece = m.expand(repl)
+            piece = m.expand(repl).replace(nul, "")
             size += len(piece)
             parts += (content[at:m.start()], piece)
             at = m.end()
@@ -94,6 +97,7 @@ try:
             continue
         new = "".join(parts) + content[at:]
         if new != content:
+            new = new.replace(nul, "")
             room -= len(new)
             changes.append([mid, new])
             if len(changes) > max_rows:
@@ -712,7 +716,8 @@ class Mnemos:
         band as unrelated same-topic pairs.
 
         Effect mirrors phase 4 EVOLVED: link older -> newer `evolves`, set
-        the older memory's valid_until to today, with a memory_history row.
+        the older memory's valid_until to today, in one transaction with the
+        memory_history rows that let undo reverse both.
         A verified, importance>=9, consolidation-locked or evergreen memory
         gets the link only: protection_reason is the guard phase 4 uses for
         both EVOLVED and SUPERSEDED.
@@ -745,16 +750,26 @@ class Mnemos:
                 continue
             if old_key[2] >= new_date:
                 continue
-            if not self.store.store_link(mid, new_id, "evolves", 0.7):
-                continue
             entry = {"id": mid, "date": old_key[2], "link": "evolves",
                      "distance": round(float(near[mid]), 4)}
             guard = protection_reason(mem)
+            undoable = getattr(self.store, "supports_history", False)
+            if guard or not undoable:
+                if not self.store.store_link(mid, new_id, "evolves", 0.7):
+                    continue
             if guard:
                 entry["valid_until"] = None
                 entry["guard"] = f"{guard}: link only"
             else:
-                self._store_update(mid, {"valid_until": today}, op_id, "series-evolves")
+                if undoable:
+                    try:
+                        self.store.apply_memory_changes(
+                            [{"id": mid, "fields": {"valid_until": today}}], op_id,
+                            "series-evolves", links={mid: ([], [[mid, new_id, "evolves", 0.7]])})
+                    except ValueError:
+                        continue  # deleted since the search
+                else:
+                    self._store_update(mid, {"valid_until": today}, op_id, "series-evolves")
                 entry["valid_until"] = today
                 entry["op_id"] = op_id
             evolved.append(entry)
@@ -884,6 +899,11 @@ class Mnemos:
         # fallback assigned a flat 0.75 to any coarse (FTS/CML/vec) match, which
         # is above the dedup threshold, so EVERY coarse match was flagged a
         # duplicate and the store was blocked, distinct or not (silent data loss).
+        # Neither scorer may call a pair duplicate that its model saw cut off:
+        # the tails can differ. Identical texts are duplicates at any length.
+        def same_text(other):
+            return other.strip() == content.strip()
+
         score = None
         best_id = None
         if self.enable_rerank and confirm_mode != "vec":
@@ -892,25 +912,39 @@ class Mnemos:
                 ranked = rerank(content, docs)
                 # rerank() hands the documents back unscored when it fails.
                 raw = ranked[0].get("_rerank_score")
-                if raw is not None:
-                    best_id, score = ranked[0]["id"], _sigmoid(raw)
             except Exception:
-                score = None  # reranker unavailable; use the vec-distance fallback
+                raw = None  # reranker unavailable; use the vec-distance fallback
+            if raw is not None:
+                for doc in ranked:
+                    score = _sigmoid(doc["_rerank_score"])
+                    if score < DEDUP_RERANK_THRESHOLD:
+                        return None, embedding
+                    other = candidates[doc["id"]]["content"]
+                    if same_text(other) or reranker_sees_whole(content, other):
+                        best_id = doc["id"]
+                        break
+                else:
+                    return None, embedding
         if score is None:
             # No usable reranker: block only on a strong vector signal, scaled so
             # the dedup threshold is reached exactly at VEC_DEDUP_MAX_DISTANCE.
             # Candidates matched only by FTS/CML (no vec distance) are not a
             # confident duplicate without the cross-encoder, so they do not block.
-            best_id = min(
-                candidates, key=lambda k: candidates[k].get("vec_distance", float("inf"))
-            )
-            dist = candidates[best_id].get("vec_distance")
-            if dist is None or dist >= VEC_DEDUP_MAX_DISTANCE:
+            near = sorted((c for c in candidates.values()
+                           if c.get("vec_distance", float("inf")) < VEC_DEDUP_MAX_DISTANCE),
+                          key=lambda c: c["vec_distance"])
+            stored = self.store.get_memories_by_ids([c["id"] for c in near])
+            for c in near:
+                mem = stored.get(c["id"])
+                if same_text(c["content"]) or (mem and embedder_sees_whole(
+                        text, prep_memory_text(mem.project, mem.content, mem.tags or "",
+                                               mem_type=mem.type, layer=mem.layer))):
+                    best_id = c["id"]
+                    break
+            else:
                 return None, embedding
-            score = 1.0 - dist * (1.0 - DEDUP_RERANK_THRESHOLD) / VEC_DEDUP_MAX_DISTANCE
-
-        if score < DEDUP_RERANK_THRESHOLD:
-            return None, embedding
+            score = 1.0 - candidates[best_id]["vec_distance"] * (
+                1.0 - DEDUP_RERANK_THRESHOLD) / VEC_DEDUP_MAX_DISTANCE
 
         cand = candidates[best_id]
         methods = sorted(cand["methods"])
@@ -1826,6 +1860,7 @@ class Mnemos:
                 return too_large(matched)
             new_by_id = {mid: new for mid, new in scan["changes"]}
         else:
+            replacement = replacement.replace("\x00", "")
             counts = {mid: n for mid, c in old_by_id.items() if (n := c.count(pattern))}
             matched = len(counts)
             if pattern == replacement:
@@ -1836,10 +1871,9 @@ class Mnemos:
             if sum(len(old_by_id[mid]) + n * growth
                    for mid, n in counts.items()) > BULK_REWRITE_MAX_OUTPUT:
                 return too_large(matched)
-            new_by_id = {mid: old_by_id[mid].replace(pattern, replacement) for mid in counts}
+            new_by_id = {mid: old_by_id[mid].replace(pattern, replacement).replace("\x00", "")
+                         for mid in counts}
 
-        new_by_id = {mid: new.replace("\x00", "") for mid, new in new_by_id.items()}
-        new_by_id = {mid: new for mid, new in new_by_id.items() if new != old_by_id[mid]}
         ids = sorted(new_by_id)
         blanked = [mid for mid in ids if not new_by_id[mid].strip()]
         if blanked and not allow_blank:
@@ -1851,7 +1885,8 @@ class Mnemos:
             "id": mid,
             "before": self._match_snippet(old_by_id[mid], "" if use_regex else pattern,
                                           preview_chars),
-            "after": self._match_snippet(new_by_id[mid], replacement, preview_chars),
+            "after": self._match_snippet(new_by_id[mid], replacement.replace("\x00", ""),
+                                         preview_chars),
             "diff_chars": len(new_by_id[mid]) - len(old_by_id[mid]),
         } for mid in ids]
         binding = hashlib.sha256(json.dumps(
@@ -2337,7 +2372,22 @@ class Mnemos:
         """
         if not self.store.supports_maintenance:
             return {"error": "doctor only supported on SQLite-based stores"}
-        report = self.store.health_check(self.namespace, migrate=migrate)
+        report = {"namespace": self.namespace, "checks": [], "issues": [],
+                  "migrations_applied": []}
+
+        def step_failed(step, e):
+            self.store.abandon_transaction()
+            report["issues"].append(f"{step}: {describe_db_error(e)}")
+
+        try:
+            report = self.store.health_check(self.namespace, migrate=migrate)
+        except sqlite3.OperationalError as e:
+            if describe_db_error(e) == str(e):
+                self.store.abandon_transaction()
+                raise
+            step_failed("Health check failed", e)
+            report["status"] = "issues_detected"
+            return report
 
         # --- Embedding coverage ---
         # Guarded: embed_status queries embed_meta columns, and schema drift
@@ -2346,7 +2396,7 @@ class Mnemos:
         try:
             cov = self.embed_status()
         except Exception as e:
-            report["issues"].append(f"Embedding coverage check failed: {e}")
+            step_failed("Embedding coverage check failed", e)
             cov = {"missing": 0, "embedded": "unknown"}
         if cov.get("missing", 0) > 0:
             report["issues"].append(
@@ -2400,7 +2450,7 @@ class Mnemos:
                         f"re-embedded {repaired}/{len(mismatched)} "
                         "hash-mismatched memories")
         except Exception as e:
-            report["issues"].append(f"Coherence check failed: {e}")
+            step_failed("Coherence check failed", e)
 
         # --- Vector model provenance ---
         # A different-dims model fails loudly at insert; a same-dims swap is
@@ -2431,7 +2481,7 @@ class Mnemos:
             else:
                 report["checks"].append("Vector provenance: consistent")
         except Exception as e:
-            report["issues"].append(f"Provenance check failed: {e}")
+            step_failed("Provenance check failed", e)
 
         # --- Store-pinned embedder ---
         # Adoption is deliberately quiet at runtime but must be visible here,
@@ -2449,7 +2499,7 @@ class Mnemos:
                         "and then run `mnemos reembed`.")
                 report["checks"].append(msg)
         except Exception as e:
-            report["issues"].append(f"Embedder pinning check failed: {e}")
+            step_failed("Embedder pinning check failed", e)
 
         # --- Mojibake (UTF-8 decoded as Latin-1 at ingestion) ---
         # Damaged operators are invisible to the CML map (it looks for the
@@ -2501,7 +2551,7 @@ class Mnemos:
                         + (f" ({failed} did not round-trip cleanly and were "
                            "left for manual review)" if failed else ""))
         except Exception as e:
-            report["issues"].append(f"Mojibake check failed: {e}")
+            step_failed("Mojibake check failed", e)
 
         # --- Store-declared reranker ---
         try:
@@ -2512,7 +2562,7 @@ class Mnemos:
                     f"(default would be '{adopted_rr[0]}'); adopted. "
                     "Explicit MNEMOS_RERANKER_MODEL env overrides.")
         except Exception as e:
-            report["issues"].append(f"Reranker declaration check failed: {e}")
+            step_failed("Reranker declaration check failed", e)
 
         # --- Language coverage ---
         # An English-only model pair on a non-English store fails silently:
@@ -2566,7 +2616,7 @@ class Mnemos:
                         "memories non-English; English-only models are fine "
                         "for this store")
         except Exception as e:
-            report["issues"].append(f"Language coverage check failed: {e}")
+            step_failed("Language coverage check failed", e)
 
         # --- Vector dimensions ---
         # The index width is fixed at creation. If the configured model no
@@ -2620,7 +2670,7 @@ class Mnemos:
                     "tiers since v10.34.1)."
                 )
         except Exception as e:
-            report["issues"].append(f"Dimension check failed: {e}")
+            step_failed("Dimension check failed", e)
 
         # --- Archive-side embedding lifecycle (v10.24.0) ---
         # The 2026-07-07 forensic audit found three archive-side drifts the
@@ -2632,7 +2682,7 @@ class Mnemos:
         try:
             self.store.check_archive_lifecycle(self.namespace, migrate, report)
         except Exception as e:
-            report["issues"].append(f"Archive-lifecycle check failed: {e}")
+            step_failed("Archive-lifecycle check failed", e)
 
         report["status"] = "healthy" if not report["issues"] else "issues_detected"
         return report
