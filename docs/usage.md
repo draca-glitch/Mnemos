@@ -107,7 +107,8 @@ mnemos briefing                      # compact ~370-token session-start summary
 mnemos embed-status                  # vector coverage report
 mnemos reindex-archived              # backfill tier-2 vectors for archived memories
 mnemos embed-fill                    # embed active memories that have no vector yet
-mnemos reembed --dry-run             # rebuild the WHOLE active vector index under the current model/dims
+mnemos reembed --dry-run             # re-embed this namespace under the current model/dims (--all-namespaces for the whole store)
+mnemos undo OP_ID                    # reverse an update, bulk rewrite, Nyx merge or verdict (ids: mnemos history)
 mnemos doctor                        # health check (schema, FTS/vector sync, coherence, dimensions, tier-2); --migrate applies safe repairs
 
 # Retrieval feedback (v10.43+): tell the log which retrievals the reply used,
@@ -240,7 +241,7 @@ Three measured configurations (LongMemEval stratified subset, R@1 with reranker;
 
 Two rules make switching safe:
 
-- **Changing the embedder requires a full re-embed.** Stored vectors are only meaningful under the model that produced them. Export `MNEMOS_EMBED_MODEL` and `MNEMOS_EMBED_DIMS`, then run `mnemos reembed` (it takes a backup first). Until you do, a populated store PINS itself to the model its vectors were built with, so upgrading Mnemos never silently reinterprets an existing index.
+- **Changing the embedder requires a full re-embed.** Stored vectors are only meaningful under the model that produced them. Export `MNEMOS_EMBED_MODEL` and `MNEMOS_EMBED_DIMS`, then run `mnemos reembed` (it takes a backup first). It re-embeds its own namespace; when the width changes and the store holds several namespaces it refuses until you pass `--all-namespaces`, because recreating the index drops the vectors of all of them. Until you do, a populated store PINS itself to the model its vectors were built with, so upgrading Mnemos never silently reinterprets an existing index.
 - **Embedders outside fastembed's catalogue (10.46.0):** `MNEMOS_EMBED_MODEL` can name any Hugging Face repo with an ONNX export, for example `intfloat/multilingual-e5-base` with `MNEMOS_EMBED_DIMS=768`. `MNEMOS_EMBED_MODEL_FILE` (default `onnx/model.onnx`) and `MNEMOS_EMBED_POOLING` (`mean` by default, `cls` for names containing `bge`) cover the rest. `mnemos reembed` checks that the model loads at the configured width before it touches the index.
 - **Changing the reranker requires nothing.** It reads text at query time and touches no stored data; swap it freely with `MNEMOS_RERANKER_MODEL`. For a store that NEEDS a specific reranker (multilingual content), declare it in the store itself: `mnemos settings set reranker_model jinaai/jina-reranker-v2-base-multilingual`. The declaration reaches every launch context that opens the store, unlike an env var, which has to be repeated in every unit file, cron entry and shell. Explicit env still overrides the declaration.
 

@@ -93,7 +93,8 @@ memory_list_tags(project?, limit?, min_count?)
 the preview and a `confirm_token`; the write repeats the same arguments with
 `dry_run=false` and that token, which is single-use, expires after ten minutes
 and is refused when the arguments or the matched memories changed in between.
-At most 500 memories per rewrite; a result that would empty a memory needs
+At most 500 memories, a replacement of 10,000 characters and 8,000,000
+characters of rewritten text per call; a result that would empty a memory needs
 `allow_blank=true`. `memory_update` and `memory_bulk_rewrite` keep the previous
 values in a history table and return an `op_id`; `mnemos undo <op_id>` puts
 them back (`mnemos history` lists operations).
@@ -239,7 +240,10 @@ export MNEMOS_TOOL_USAGE_LOG=1       # optional: MCP call diagnostics
 
 The retrieval log stores every query verbatim with the namespace it ran in;
 `mnemos retrieval-report` reads only the current namespace, and Nyx phase 6
-deletes rows older than `MNEMOS_RETRIEVAL_LOG_DAYS` (default 365).
+deletes rows older than `MNEMOS_RETRIEVAL_LOG_DAYS` (default 365). A query over
+500 characters is logged cut, once per search. Search itself reads the first
+4000 characters of a query (`MNEMOS_SEARCH_QUERY_MAX_CHARS`) and says so in
+`query_truncated` when it cut one.
 
 - **Models loaded**: embedder + reranker + LLM API (no local LLM weights)
 - **Search**: full hybrid pipeline (unchanged from standard profile)

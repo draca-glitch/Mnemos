@@ -72,6 +72,33 @@ by ID are unaffected. A date set by mistake is removed with
 `memory_update(id=..., valid_until=null)` or `mnemos update ID --clear
 valid_until` (10.40.1); the memory returns to default search immediately.
 
+### Validity is a matter of days (10.47.0)
+
+A time part cannot be honoured, so it is turned into a day when it is stored:
+`valid_from` keeps its date, `valid_until` with a time other than midnight
+becomes the next day. A memory is never hidden earlier than asked.
+
+### What expires an older entry of a dated series (10.47.0)
+
+The new entry must have the same words before its date as the old one, all of
+them; only the first three used to count. Parts of one oversized text that was
+split at store time never expire each other.
+
+### Status and vectors (10.47.0)
+
+Changing `status` through `update` or `undo` moves the vector between the
+active and the archived index in the same transaction, or embeds the memory
+when there is no vector to move. Vector and hybrid search with
+`status="archived"` or `"all"` read both indexes.
+
+## Undo
+
+`update`, `bulk_rewrite`, series expiry, Nyx merges, Nyx verdicts and
+importance demotions write the previous values to `memory_history`; `mnemos
+undo OP_ID` puts them back. It refuses when a field changed since, or when a
+merged memory was edited after the merge, unless forced. A hard delete also
+removes the memory's history and retrieval-log rows and cannot be undone.
+
 ## Access and confirmation
 
 `memory_get` still increments `access_count`, updates `last_accessed`, and

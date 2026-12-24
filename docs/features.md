@@ -102,7 +102,7 @@ The decay curve uses two half-lives:
 The only ways memories ever leave the active set:
 
 - `mnemos delete <id>` archives a memory (still in DB, hidden from default search)
-- `mnemos delete <id> --hard` permanently removes the row and its vector
+- `mnemos delete <id> --hard` permanently removes the row, its vector, its links and its entries in the change history and the retrieval log; it cannot be undone
 - The optional Nyx cycle Phase 2 merges near-duplicates into a consolidated super-memory; the originals get archived but remain queryable via `nyx_insights`
 - `mnemos doctor` flags memories untouched for 90+ days as "stale" but takes no action
 

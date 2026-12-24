@@ -6,6 +6,51 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.47.0] - 2026-12-24 (consolidation loses nothing and can be undone)
+
+BEHAVIOUR CHANGE: consolidation refuses more merges and verdicts than before,
+`mnemos reembed` works on its own namespace, `status="archived"` searches the
+archived vectors, and access decay no longer lowers an importance the caller
+set.
+
+An audit of the whole code base found places where the nightly cycle could drop
+a fact, a privacy tag or a protected memory without a trace, and store paths
+that expired or hid the wrong memory.
+
+### Consolidation
+- **A merge is all-or-nothing.** The vector move committed halfway, so an error after it left half a merge that was reported as success. Everything commits together now, and an error rolls back and is counted.
+- **A merge keeps what protects its sources.** `verified` needs every source, a tag containing `private` or `evergreen` survives from any source, `subcategory` is kept when all agree. Expired, not-yet-valid and differently valid memories are not merged, because they would return as current facts.
+- **Merges and verdicts check that nothing changed.** The affected rows are re-read inside the write transaction, so an edit made while the cycle ran is not overwritten.
+- **`mnemos undo` reverses merges, `SUPERSEDED` and `EVOLVED`**, links and vectors included. An undone merge is not made again, an undone verdict is not judged again, and undo refuses to archive a merged memory that was edited since.
+- **Links follow a merge** to the merged memory, and link cleanup keeps `superseded_by`, `evolves` and `merged_into`, the only record of what an archived memory became.
+- **The judge cannot archive or expire a protected memory.** The guard covers `verified`, importance 9 and up, `consolidation_lock` and `evergreen`, for both verdicts and for dated series at store time.
+- **An unclear judge reply is no verdict.** It used to count as compatible and cleared the pair for good. Emphasis, a colon and a label are accepted; a reply that contradicts itself is not.
+- **An LLM outage no longer empties the candidate queue.** A candidate is deleted with the write of its verdict, and the queue is read per namespace.
+- **NLI does not judge what it cannot see.** Two texts that differ only after 512 tokens were called equal and one was dropped, in the merge and in the duplicate check. They count as different now.
+- **Consolidation writes to the namespace it reads,** not to the one in the environment.
+- **LLM merge replies are checked** against their sources (numbers, names, negations, coverage) and replaced by concatenation when they lose or add something. The check is lexical. Only `MNEMOS_MERGE_ENGINE=llm` uses it.
+
+### Store and retrieval
+- **Legacy FTS triggers are removed on open.** A store that came from the pre-Mnemos server could carry two sets, which indexed every write twice and damaged the index on delete. They are dropped and the index is rebuilt once.
+- **`mnemos doctor` can fail its FTS check.** It compared a count with itself; it runs FTS5's integrity check against the table now.
+- **`mnemos reembed` and `reindex-archived --rebuild` leave other namespaces alone.** They dropped the shared index and refilled one namespace. Vectors are replaced in place; a width change on a store with several namespaces needs `--all-namespaces` and rebuilds all of them.
+- **Dated series compare the whole subject.** Three words were enough to expire a memory about something else. Parts of one split text no longer expire each other.
+- **Changing `status` moves the vector** to the matching index, in `update` and in `undo`.
+- **`status="archived"` and `"all"` search the archived vectors.** They only found keyword hits.
+- **An expired memory is no duplicate** in the CML subject check either.
+- **A time in `valid_from` or `valid_until` becomes a day.** `valid_from` with a time hid the memory until the next day.
+- **A failed reranker falls back to vector distance** in the duplicate check; its unscored reply counted as 0.5.
+- **`snippet_chars` works above 400.** FTS5's `snippet()` stops at 64 tokens; larger windows are cut from the highlighted text.
+
+### Resources and hygiene
+- **Search reads the first 4000 characters of a query** (`MNEMOS_SEARCH_QUERY_MAX_CHARS`) and reports `query_truncated`. A very long query blocked the shared server for seconds. The retrieval log keeps 500 characters of it, once per search instead of once per hit.
+- **`memory_bulk_rewrite` checks its limits before building texts,** and has two more: 10,000 characters of replacement, 8,000,000 of output. A dry run could use gigabytes.
+- **Access decay lowers only what reads raised,** never below the starting value, in its own namespace, with a history row.
+- **A hard delete removes the memory's history and retrieval-log rows,** which kept its text.
+
+### Schema
+- New column `memories.base_importance INTEGER DEFAULT NULL`, added when the store is first opened.
+
 ## [10.46.1] - 2026-12-24 (temporal decay follows the age of a memory)
 
 ### Fixed
