@@ -6,6 +6,18 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.47.2] - 2026-12-24 (dry runs do not migrate, failed writes roll back)
+
+### Fixed
+- **A dry run no longer migrates the store it opens.** `consolidate`, `memory_bulk_rewrite`, `remediate-oversized`, `embed-fill` and `reembed` opened an older store the normal way, which added its missing tables and columns, before the dry run itself wrote nothing. A dry run now opens the store without migrating it. When a table or column is missing it is refused, the message names what is missing, and the file is not touched; any normal command (`mnemos stats`) migrates the store, then the dry run works. A store that only lacks an index is read as it is. A dry run against a path with no store is refused too and creates nothing.
+- **A write that fails leaves no transaction open.** Reading a memory by id, links, archiving, the importance bump, store settings, Nyx insights, the citation marks and the logs left the connection inside a transaction when the database was locked, so that the next all-or-nothing write on it was refused. They roll back now. A hard delete and the two vector index resets are one transaction each: an error halfway undoes the steps before it.
+- **`memory_bulk_rewrite` with a literal pattern finds text behind a NUL byte.** SQLite's `LIKE` stops at the first NUL, which rows written before 10.47.0 may hold. Rows are selected by comparing bytes, so only those with the exact text are loaded, and a long repetitive pattern no longer takes minutes (4 MB rows of one letter: 78 s before, 1.2 s now).
+
+### Changed
+- Store interface: `find_memories_by_content` takes `contains` (exact text) in place of the LIKE pattern `content_pattern`, and stores have a `dry_run()` context manager that does nothing by default.
+
+No schema change. Tests: `tests/test_v1047_2_followups.py`.
+
 ## [10.47.1] - 2026-12-24 (follow-ups to the audit fixes)
 
 ### Fixed

@@ -120,7 +120,7 @@ mnemos retrieval-report --days 30
 mnemos prime "current task description"
 
 # Nyx cycle consolidation (nightly tier is zero-LLM; weekly LLM tier optional, see below)
-mnemos consolidate                   # dry run, default phases; writes nothing to the database
+mnemos consolidate                   # dry run, default phases; writes nothing to the database, refused on an older schema
 mnemos consolidate --execute         # apply changes (runs the zero-LLM core; LLM phases run only if a key is set)
 mnemos consolidate --nyx --execute   # include synthesis (Phase 5)
 

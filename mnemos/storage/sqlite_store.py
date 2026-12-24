@@ -30,7 +30,7 @@ import sys
 import time
 from typing import Optional
 
-from .base import MnemosStore, Memory, SearchResult
+from .base import DryRunRefused, MnemosStore, Memory, SearchResult
 from ..constants import (
     DEFAULT_DB_PATH, DEFAULT_NAMESPACE, FASTEMBED_DIMS, FASTEMBED_MODEL,
     BM25_WEIGHTS, RANKING_ORDER_SQL, BM25_CALL, AUDIT_LINK_RELATIONS,
@@ -99,9 +99,13 @@ def write_tx(conn):
 
 
 @contextmanager
-def _own_or_joined_tx(conn, commit):
+def _own_or_joined_tx(conn, commit=True):
     """commit=False joins the caller's transaction and leaves its outcome to
-    the caller. commit=True ends it here, whether this opened it or not."""
+    the caller. commit=True ends it here, whether this opened it or not.
+
+    A bare write belongs in this or in write_tx: Python opens a transaction
+    before an INSERT, UPDATE or DELETE and leaves it open when the
+    statement fails, on a lock for example."""
     if not commit:
         yield conn
         return
@@ -315,6 +319,9 @@ def _create_private(path):
         pass
 
 
+_META_BACKFILL = ("text_hash", "model", "embedded_at")
+
+
 def _ensure_vec_db(path, dims=FASTEMBED_DIMS):
     """Open a SQLite connection with the sqlite-vec extension loaded."""
     import sqlite_vec
@@ -380,13 +387,23 @@ def _ensure_vec_db(path, dims=FASTEMBED_DIMS):
     # non-constant default, hence nullable embedded_at here.
     for table in ("embed_meta", "embed_meta_arch"):
         existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        for col in ("text_hash", "model", "embedded_at"):
+        for col in _META_BACKFILL:
             if col not in existing:
                 try:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT")
                 except Exception:
                     pass
     return conn
+
+
+def _schema_objects(conn):
+    """Names of the tables, without those SQLite and the virtual tables keep
+    for themselves."""
+    tables = {r[0]: r[1] or "" for r in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table'")}
+    virtual = {n for n, sql in tables.items() if sql.upper().startswith("CREATE VIRTUAL")}
+    own = tuple(f"{n}_" for n in virtual) + ("sqlite_",)
+    return {n for n in tables if n in virtual or not n.startswith(own)}
 
 
 class SQLiteStore(MnemosStore):
@@ -409,6 +426,7 @@ class SQLiteStore(MnemosStore):
         self._embed_adopted = False
         self._embed_adoption: dict = {}
         self._reranker_adoption = None
+        self._dry_run = False
 
     def for_namespace(self, namespace: str) -> "SQLiteStore":
         return SQLiteStore(db_path=self.db_path, namespace=namespace)
@@ -422,6 +440,8 @@ class SQLiteStore(MnemosStore):
                 return self._conn
             except (sqlite3.ProgrammingError, sqlite3.OperationalError):
                 self._conn = None
+        if self._dry_run and self.db_path != ":memory:":
+            return self._open_unmigrated()
         self._conn = _ensure_vec_db(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA synchronous=NORMAL")
@@ -439,6 +459,81 @@ class SQLiteStore(MnemosStore):
             raise
         self._adopt_embed_config(self._conn)
         return self._conn
+
+    @contextmanager
+    def dry_run(self):
+        """Nothing inside this block changes the store. SQLite refuses every
+        write, and a store that is not open yet is read as it is: opening it
+        the normal way would migrate it. Raises DryRunRefused when its schema
+        is too old to read."""
+        if self._dry_run:
+            yield
+            return
+        self._dry_run = True
+        before = self._conn
+        try:
+            conn = self._get_conn()
+            conn.execute("PRAGMA query_only=ON")
+            yield
+        finally:
+            self._dry_run = False
+            if self._conn is before or self.db_path == ":memory:":
+                if self._conn is not None:
+                    self._conn.execute("PRAGMA query_only=OFF")
+            else:
+                # Not kept: the next command needs a migrated connection.
+                self.close()
+
+    def _open_unmigrated(self):
+        import sqlite_vec
+        if not os.path.exists(self.db_path):
+            raise DryRunRefused(f"dry run refused: there is no store at {self.db_path}, "
+                                "and a dry run does not create one")
+        leftover_wal = os.path.exists(os.path.realpath(self.db_path) + "-wal")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if leftover_wal and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+                # Python 3.12. Closing would write the WAL into the main file.
+                conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            missing = self._missing_schema(conn)
+            if missing:
+                raise DryRunRefused(
+                    f"dry run refused: {self.db_path} has an older schema and lacks "
+                    f"{', '.join(missing)}. Nothing was changed. Any normal command, for example "
+                    "`mnemos stats`, migrates the store when it opens it (copy the file first if "
+                    "you want to keep it as it is); then repeat the dry run")
+        except BaseException:
+            conn.close()
+            raise
+        conn.row_factory = sqlite3.Row
+        self._conn = conn
+        self._adopt_embed_config(conn)
+        return conn
+
+    def _missing_schema(self, conn):
+        """The tables and columns that opening the store normally would add.
+        Missing indexes and old triggers do not hinder reading."""
+        ref = SQLiteStore(db_path=":memory:")
+        ref._conn = _ensure_vec_db(":memory:")
+        try:
+            ref.init_schema()
+            tables = _schema_objects(ref._conn)
+        finally:
+            ref.close()
+        have = _schema_objects(conn)
+        missing = [f"table {name}" for name in sorted(tables - have)]
+        added = {"memories": [col for col, _ in self._MEMORIES_BACKFILL],
+                 "embed_meta": _META_BACKFILL, "embed_meta_arch": _META_BACKFILL,
+                 "retrieval_log": ["namespace"]}
+        for table, cols in added.items():
+            if table in have:
+                present = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                missing += [f"column {table}.{col}" for col in cols if col not in present]
+        return missing
 
     def _adopt_embed_config(self, conn):
         """Pin the embedder to whatever this store's vectors were built with.
@@ -550,10 +645,10 @@ class SQLiteStore(MnemosStore):
         else:
             ddl = ("CREATE VIRTUAL TABLE embed_vec_arch USING vec0("
                    f"id INTEGER PRIMARY KEY, embedding float[{dims}])")
-        conn.execute("DROP TABLE IF EXISTS embed_vec_arch")
-        conn.execute(ddl)
-        conn.execute("DELETE FROM embed_meta_arch")
-        conn.commit()
+        with _own_or_joined_tx(conn):
+            conn.execute("DROP TABLE IF EXISTS embed_vec_arch")
+            conn.execute(ddl)
+            conn.execute("DELETE FROM embed_meta_arch")
 
     def reset_vec_index(self, dims: int):
         """Drop and recreate embed_vec at `dims`, clearing active vector meta.
@@ -576,10 +671,10 @@ class SQLiteStore(MnemosStore):
         else:
             ddl = ("CREATE VIRTUAL TABLE embed_vec USING vec0("
                    f"embedding float[{dims}])")
-        conn.execute("DROP TABLE IF EXISTS embed_vec")
-        conn.execute(ddl)
-        conn.execute("DELETE FROM embed_meta WHERE source_db = 'memory'")
-        conn.commit()
+        with _own_or_joined_tx(conn):
+            conn.execute("DROP TABLE IF EXISTS embed_vec")
+            conn.execute(ddl)
+            conn.execute("DELETE FROM embed_meta WHERE source_db = 'memory'")
         self._vec_join_col = None
 
     def backup(self, dest_path: str) -> str:
@@ -616,6 +711,24 @@ class SQLiteStore(MnemosStore):
         return dest_path
 
     # --- Schema ---
+
+    _MEMORIES_BACKFILL = [
+        ("namespace",         "TEXT NOT NULL DEFAULT 'default'"),
+        ("type",              "TEXT DEFAULT 'fact'"),
+        ("nyx_processed",     "TEXT DEFAULT NULL"),
+        ("subcategory",       "TEXT DEFAULT NULL"),
+        ("valid_from",        "TEXT DEFAULT NULL"),
+        ("valid_until",       "TEXT DEFAULT NULL"),
+        ("layer",             "TEXT DEFAULT 'semantic'"),
+        ("consolidation_lock", "INTEGER DEFAULT 0"),
+        ("verified",          "INTEGER DEFAULT 0"),
+        ("last_confirmed",    "TEXT DEFAULT NULL"),
+        ("last_accessed",     "TEXT DEFAULT NULL"),
+        # v10.47.0: what importance was before reads raised it, NULL
+        # when no read did. Access decay never goes below it.
+        ("base_importance",   "INTEGER DEFAULT NULL"),
+        ("updated_at",        "TEXT DEFAULT (datetime('now', 'localtime'))"),
+    ]
 
     def init_schema(self):
         conn = self._conn
@@ -655,24 +768,7 @@ class SQLiteStore(MnemosStore):
         # namespace" at the first index create - a cryptic first-run failure
         # that's now a silent migration.
         existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
-        _column_backfills = [
-            ("namespace",         "TEXT NOT NULL DEFAULT 'default'"),
-            ("type",              "TEXT DEFAULT 'fact'"),
-            ("nyx_processed",     "TEXT DEFAULT NULL"),
-            ("subcategory",       "TEXT DEFAULT NULL"),
-            ("valid_from",        "TEXT DEFAULT NULL"),
-            ("valid_until",       "TEXT DEFAULT NULL"),
-            ("layer",             "TEXT DEFAULT 'semantic'"),
-            ("consolidation_lock", "INTEGER DEFAULT 0"),
-            ("verified",          "INTEGER DEFAULT 0"),
-            ("last_confirmed",    "TEXT DEFAULT NULL"),
-            ("last_accessed",     "TEXT DEFAULT NULL"),
-            # v10.47.0: what importance was before reads raised it, NULL
-            # when no read did. Access decay never goes below it.
-            ("base_importance",   "INTEGER DEFAULT NULL"),
-            ("updated_at",        "TEXT DEFAULT (datetime('now', 'localtime'))"),
-        ]
-        for col, coldef in _column_backfills:
+        for col, coldef in self._MEMORIES_BACKFILL:
             if col not in existing_cols:
                 try:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {coldef}")
@@ -986,13 +1082,13 @@ class SQLiteStore(MnemosStore):
     def get_memory(self, mid: int, increment_access: bool = True) -> Optional[Memory]:
         conn = self._get_conn()
         if increment_access:
-            conn.execute(
-                "UPDATE memories SET access_count = access_count + 1, "
-                "last_accessed = datetime('now', 'localtime') "
-                "WHERE id = ? AND namespace = ?",
-                (mid, self.namespace),
-            )
-            conn.commit()
+            with _own_or_joined_tx(conn):
+                conn.execute(
+                    "UPDATE memories SET access_count = access_count + 1, "
+                    "last_accessed = datetime('now', 'localtime') "
+                    "WHERE id = ? AND namespace = ?",
+                    (mid, self.namespace),
+                )
         row = conn.execute(
             "SELECT * FROM memories WHERE id = ? AND namespace = ?",
             (mid, self.namespace),
@@ -1070,13 +1166,12 @@ class SQLiteStore(MnemosStore):
     def raise_importance(self, mid: int, importance: int) -> bool:
         """Access-driven bump. Remembers the importance the memory had before
         reads raised it, so decay can go back to that and no further."""
-        conn = self._get_conn()
-        cur = conn.execute(
-            "UPDATE memories SET base_importance = COALESCE(base_importance, importance), "
-            "importance = ?, updated_at = datetime('now', 'localtime') "
-            "WHERE id = ? AND namespace = ? AND importance < ?",
-            (importance, mid, self.namespace, importance))
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            cur = conn.execute(
+                "UPDATE memories SET base_importance = COALESCE(base_importance, importance), "
+                "importance = ?, updated_at = datetime('now', 'localtime') "
+                "WHERE id = ? AND namespace = ? AND importance < ?",
+                (importance, mid, self.namespace, importance))
         return cur.rowcount > 0
 
     def _sync_vector_tier(self, conn, current, fields, embedding, text_hash):
@@ -1194,67 +1289,65 @@ class SQLiteStore(MnemosStore):
         memory_history and retrieval_log. A hard delete cannot be undone."""
         conn = self._get_conn()
         if hard:
-            if not conn.in_transaction:
-                conn.execute("BEGIN IMMEDIATE")
-            join_col = self._get_vec_join_col()
-            # Remove embedding first
-            existing = conn.execute(
-                "SELECT id FROM embed_meta WHERE source_db = ? AND source_id = ?",
-                (self.SOURCE_KEY, mid),
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    f"DELETE FROM embed_vec WHERE {join_col} = ?",
-                    (existing["id"],),
-                )
-                conn.execute(
-                    "DELETE FROM embed_meta WHERE source_db = ? AND source_id = ?",
+            with _own_or_joined_tx(conn):
+                join_col = self._get_vec_join_col()
+                # Remove embedding first
+                existing = conn.execute(
+                    "SELECT id FROM embed_meta WHERE source_db = ? AND source_id = ?",
                     (self.SOURCE_KEY, mid),
-                )
-            # Tier-2 rows too: hard delete used to stop at the active index,
-            # leaving arch meta/vec rows behind forever (3 orphans found in
-            # prod by the 2026-07-07 audit).
-            arch = conn.execute(
-                "SELECT id FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
-                (self.SOURCE_KEY, mid),
-            ).fetchone()
-            if arch:
-                arch_col = _arch_join_col(conn)
-                conn.execute(
-                    f"DELETE FROM embed_vec_arch WHERE {arch_col} = ?",
-                    (arch["id"],),
-                )
-                conn.execute(
-                    "DELETE FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        f"DELETE FROM embed_vec WHERE {join_col} = ?",
+                        (existing["id"],),
+                    )
+                    conn.execute(
+                        "DELETE FROM embed_meta WHERE source_db = ? AND source_id = ?",
+                        (self.SOURCE_KEY, mid),
+                    )
+                # Tier-2 rows too: hard delete used to stop at the active index,
+                # leaving arch meta/vec rows behind forever (3 orphans found in
+                # prod by the 2026-07-07 audit).
+                arch = conn.execute(
+                    "SELECT id FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
                     (self.SOURCE_KEY, mid),
+                ).fetchone()
+                if arch:
+                    arch_col = _arch_join_col(conn)
+                    conn.execute(
+                        f"DELETE FROM embed_vec_arch WHERE {arch_col} = ?",
+                        (arch["id"],),
+                    )
+                    conn.execute(
+                        "DELETE FROM embed_meta_arch WHERE source_db = ? AND source_id = ?",
+                        (self.SOURCE_KEY, mid),
+                    )
+                # Links referencing a hard-deleted memory would otherwise persist
+                # as phantom rows forever (nothing else ever prunes by absence).
+                conn.execute(
+                    "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
+                    (mid, mid),
                 )
-            # Links referencing a hard-deleted memory would otherwise persist
-            # as phantom rows forever (nothing else ever prunes by absence).
-            conn.execute(
-                "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
-                (mid, mid),
-            )
-            # Both keep text of the memory, or of searches that found it.
-            conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mid,))
-            conn.execute("DELETE FROM retrieval_log WHERE memory_id = ?", (mid,))
-            cur = conn.execute(
-                "DELETE FROM memories WHERE id = ? AND namespace = ?",
-                (mid, self.namespace),
-            )
-            if cur.rowcount == 0:
-                conn.rollback()
-                return False
-            conn.commit()
+                # Both keep text of the memory, or of searches that found it.
+                conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mid,))
+                conn.execute("DELETE FROM retrieval_log WHERE memory_id = ?", (mid,))
+                cur = conn.execute(
+                    "DELETE FROM memories WHERE id = ? AND namespace = ?",
+                    (mid, self.namespace),
+                )
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    return False
         else:
-            cur = conn.execute(
-                "UPDATE memories SET status = 'archived', updated_at = datetime('now', 'localtime') "
-                "WHERE id = ? AND namespace = ?",
-                (mid, self.namespace),
-            )
-            if cur.rowcount == 0:
-                conn.rollback()
-                return False
-            conn.commit()
+            with _own_or_joined_tx(conn):
+                cur = conn.execute(
+                    "UPDATE memories SET status = 'archived', updated_at = datetime('now', 'localtime') "
+                    "WHERE id = ? AND namespace = ?",
+                    (mid, self.namespace),
+                )
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    return False
             # Move the vector into the tier-2 index so the archived memory
             # stays reachable by expand_merged. Never blocks the archive
             # itself; reindex-archived is the catch-up for failures here.
@@ -1491,16 +1584,15 @@ class SQLiteStore(MnemosStore):
     # --- Links ---
 
     def store_link(self, source_id, target_id, relation_type, strength=0.5) -> bool:
-        conn = self._get_conn()
         endpoints = self.get_memories_by_ids([source_id, target_id])
         if any(mid not in endpoints for mid in (source_id, target_id)):
             return False
-        conn.execute(
-            "INSERT OR IGNORE INTO memory_links (source_id, target_id, relation_type, strength) "
-            "VALUES (?, ?, ?, ?)",
-            (source_id, target_id, relation_type, strength),
-        )
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_links (source_id, target_id, relation_type, strength) "
+                "VALUES (?, ?, ?, ?)",
+                (source_id, target_id, relation_type, strength),
+            )
         return True
 
     def get_links(self, memory_ids, include_audit=False):
@@ -1543,13 +1635,12 @@ class SQLiteStore(MnemosStore):
     # --- Consolidation ---
 
     def store_nyx_insight(self, memory_id, source_ids, insight_type, consolidation_type="aggregation"):
-        conn = self._get_conn()
-        conn.execute(
-            "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, consolidation_type) "
-            "VALUES (?, ?, ?, ?)",
-            (memory_id, ",".join(str(s) for s in source_ids), insight_type, consolidation_type),
-        )
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            conn.execute(
+                "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, consolidation_type) "
+                "VALUES (?, ?, ?, ?)",
+                (memory_id, ",".join(str(s) for s in source_ids), insight_type, consolidation_type),
+            )
 
     def get_merged_sources(self, memory_id, valid_only=True):
         """Return source memories that were merged into the given memory.
@@ -1626,18 +1717,17 @@ class SQLiteStore(MnemosStore):
         never fired, so the reason goes to stderr.
         """
         try:
-            conn = self._get_conn()
-            conn.execute(
-                "INSERT INTO consolidation_log "
-                "(clusters_found, clusters_merged, memories_archived, "
-                " memories_created, access_decayed, importance_demoted, "
-                " details, phase_details) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (clusters_found, clusters_merged, memories_archived,
-                 memories_created, access_decayed, importance_demoted,
-                 details, phase_details),
-            )
-            conn.commit()
+            with _own_or_joined_tx(self._get_conn()) as conn:
+                conn.execute(
+                    "INSERT INTO consolidation_log "
+                    "(clusters_found, clusters_merged, memories_archived, "
+                    " memories_created, access_decayed, importance_demoted, "
+                    " details, phase_details) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (clusters_found, clusters_merged, memories_archived,
+                     memories_created, access_decayed, importance_demoted,
+                     details, phase_details),
+                )
         except Exception as e:
             sys.stderr.write(f"Mnemos: consolidation_log write failed: {e}\n")
             sys.stderr.flush()
@@ -1653,17 +1743,16 @@ class SQLiteStore(MnemosStore):
         if not tool_name:
             return
         try:
-            conn = self._get_conn()
-            # called_at is set explicitly rather than relying on the column
-            # default: tables created by pre-package deployments declare
-            # called_at NOT NULL with no default, and relying on the default
-            # there makes every insert fail (and get swallowed) silently.
-            conn.execute(
-                "INSERT INTO tool_usage (tool_name, called_at) "
-                "VALUES (?, datetime('now', 'localtime'))",
-                (tool_name,),
-            )
-            conn.commit()
+            with _own_or_joined_tx(self._get_conn()) as conn:
+                # called_at is set explicitly rather than relying on the column
+                # default: tables created by pre-package deployments declare
+                # called_at NOT NULL with no default, and relying on the default
+                # there makes every insert fail (and get swallowed) silently.
+                conn.execute(
+                    "INSERT INTO tool_usage (tool_name, called_at) "
+                    "VALUES (?, datetime('now', 'localtime'))",
+                    (tool_name,),
+                )
         except Exception:
             pass
 
@@ -1684,14 +1773,13 @@ class SQLiteStore(MnemosStore):
             return
         text, key = _log_query(query)
         try:
-            conn = self._get_conn()
-            conn.executemany(
-                "INSERT INTO retrieval_log (memory_id, query, session_id, namespace) "
-                "VALUES (?, ?, ?, ?)",
-                [(mid, key if i else text, session_id, self.namespace)
-                 for i, mid in enumerate(memory_ids)],
-            )
-            conn.commit()
+            with _own_or_joined_tx(self._get_conn()) as conn:
+                conn.executemany(
+                    "INSERT INTO retrieval_log (memory_id, query, session_id, namespace) "
+                    "VALUES (?, ?, ?, ?)",
+                    [(mid, key if i else text, session_id, self.namespace)
+                     for i, mid in enumerate(memory_ids)],
+                )
         except Exception:
             pass
 
@@ -1945,14 +2033,13 @@ class SQLiteStore(MnemosStore):
 
     def mark_retrieval_useful(self, memory_id: int) -> None:
         try:
-            conn = self._get_conn()
-            conn.execute(
-                "UPDATE retrieval_log SET useful = 1 "
-                "WHERE memory_id = ? AND useful IS NULL "
-                "AND retrieved_at >= datetime('now', 'localtime', '-24 hours')",
-                (memory_id,),
-            )
-            conn.commit()
+            with _own_or_joined_tx(self._get_conn()) as conn:
+                conn.execute(
+                    "UPDATE retrieval_log SET useful = 1 "
+                    "WHERE memory_id = ? AND useful IS NULL "
+                    "AND retrieved_at >= datetime('now', 'localtime', '-24 hours')",
+                    (memory_id,),
+                )
         except Exception:
             pass
 
@@ -1973,35 +2060,33 @@ class SQLiteStore(MnemosStore):
         if not pairs:
             return 0
         since = self._since_or_default(since)
-        conn = self._get_conn()
-        n = 0
-        for query, memory_id in pairs:
-            match, args = _log_match(query)
-            cur = conn.execute(
-                "UPDATE retrieval_log SET useful = 1 "
-                f"WHERE {match} AND memory_id = ? "
-                "AND (useful IS NULL OR useful = 0) AND retrieved_at >= ?",
-                (*args, int(memory_id), since),
-            )
-            n += cur.rowcount
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            n = 0
+            for query, memory_id in pairs:
+                match, args = _log_match(query)
+                cur = conn.execute(
+                    "UPDATE retrieval_log SET useful = 1 "
+                    f"WHERE {match} AND memory_id = ? "
+                    "AND (useful IS NULL OR useful = 0) AND retrieved_at >= ?",
+                    (*args, int(memory_id), since),
+                )
+                n += cur.rowcount
         return n
 
     def mark_retrievals_uncited(self, queries, since=None):
         if not queries:
             return 0
         since = self._since_or_default(since)
-        conn = self._get_conn()
-        n = 0
-        for query in set(queries):
-            match, args = _log_match(query)
-            cur = conn.execute(
-                "UPDATE retrieval_log SET useful = 0 "
-                f"WHERE {match} AND namespace = ? AND useful IS NULL AND retrieved_at >= ?",
-                (*args, self.namespace, since),
-            )
-            n += cur.rowcount
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            n = 0
+            for query in set(queries):
+                match, args = _log_match(query)
+                cur = conn.execute(
+                    "UPDATE retrieval_log SET useful = 0 "
+                    f"WHERE {match} AND namespace = ? AND useful IS NULL AND retrieved_at >= ?",
+                    (*args, self.namespace, since),
+                )
+                n += cur.rowcount
         return n
 
     def retrieval_report(self, days=30):
@@ -2048,7 +2133,7 @@ class SQLiteStore(MnemosStore):
         namespace: str,
         project: Optional[str] = None,
         tags: Optional[str] = None,
-        content_pattern: Optional[str] = None,
+        contains: Optional[str] = None,
     ) -> list:
         conn = self._get_conn()
         where = "status = 'active' AND namespace = ?"
@@ -2063,9 +2148,11 @@ class SQLiteStore(MnemosStore):
             # 'unnamed' when user asked for 'name' - substring leak.
             where += " AND (',' || tags || ',') LIKE ? ESCAPE '\\'"
             params.append(f"%,{like_escape(tags)},%")
-        if content_pattern:
-            where += " AND content LIKE ? ESCAPE '\\'"
-            params.append(content_pattern)
+        if contains:
+            # Compared as bytes: SQLite's LIKE stops at a NUL, which rows
+            # written before 10.47.0 may hold.
+            where += " AND instr(CAST(content AS BLOB), CAST(? AS BLOB)) > 0"
+            params.append(contains)
         rows = conn.execute(
             f"SELECT id, content FROM memories WHERE {where}", params,
         ).fetchall()
@@ -2480,15 +2567,14 @@ class SQLiteStore(MnemosStore):
             return None
 
     def set_store_setting(self, key, value):
-        conn = self._get_conn()
-        if value is None:
-            conn.execute("DELETE FROM store_settings WHERE key = ?", (key,))
-        else:
-            conn.execute(
-                "INSERT INTO store_settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
-                "updated_at = datetime('now', 'localtime')", (key, value))
-        conn.commit()
+        with _own_or_joined_tx(self._get_conn()) as conn:
+            if value is None:
+                conn.execute("DELETE FROM store_settings WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    "INSERT INTO store_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                    "updated_at = datetime('now', 'localtime')", (key, value))
 
     def get_arch_provenance_mismatch(self, current_model_id):
         """Count tier-2 vectors whose recorded model differs from current."""

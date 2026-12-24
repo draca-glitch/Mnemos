@@ -303,6 +303,17 @@ def run_nyx_cycle(
 
     Returns: dict of phase stats
     """
+    if not execute:
+        # Not migrated on open, and SQLite refuses any write a phase would
+        # still attempt.
+        with store.dry_run():
+            return _run_phases(store, _sqlite_connection(store), False, phases, surge, project)
+    conn = _sqlite_connection(store)
+    _migrate_nyx_schema(conn)
+    return _run_phases(store, conn, True, phases, surge, project)
+
+
+def _sqlite_connection(store):
     # Nyx is deliberately SQLite-native; raw_connection() is the sanctioned
     # escape hatch (returns None on backends without an SQLite side).
     conn = store.raw_connection()
@@ -313,15 +324,7 @@ def run_nyx_cycle(
         )
 
     conn.row_factory = sqlite3.Row
-    if execute:
-        _migrate_nyx_schema(conn)
-        return _run_phases(store, conn, True, phases, surge, project)
-    # SQLite refuses any write a phase would still attempt.
-    conn.execute("PRAGMA query_only=ON")
-    try:
-        return _run_phases(store, conn, False, phases, surge, project)
-    finally:
-        conn.execute("PRAGMA query_only=OFF")
+    return conn
 
 
 def _run_phases(store, conn, execute, phases, surge, project):

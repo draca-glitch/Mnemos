@@ -13,7 +13,9 @@ The actual data persistence is delegated to a MnemosStore implementation,
 making Mnemos backend-agnostic.
 """
 
+import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -25,10 +27,11 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Optional
 
-from .storage.base import MnemosStore, Memory
+from .storage.base import DryRunRefused, MnemosStore, Memory
 from .storage.sqlite_store import (
     SQLiteStore, _summarize_quick_check, describe_db_error, new_op_id as _new_op_id)
 from .embed import (
@@ -244,6 +247,22 @@ def _series_key(content):
         key = " ".join(t.lower() for t in tokens)
         return prefix[0], key, m.group(1)
     return None
+
+
+def _dry_run_changes_nothing(method):
+    """Runs a method called with dry_run=True inside the store's dry_run()."""
+    signature = inspect.signature(method)
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        if not signature.bind(self, *args, **kwargs).arguments.get("dry_run"):
+            return method(self, *args, **kwargs)
+        try:
+            with self.store.dry_run():
+                return method(self, *args, **kwargs)
+        except DryRunRefused as e:
+            return {"error": str(e), "dry_run": True}
+    return run
 
 
 class Mnemos:
@@ -571,6 +590,7 @@ class Mnemos:
             "layer": layer, **({"evolved": evolved} if evolved else {}),
         }
 
+    @_dry_run_changes_nothing
     def remediate_oversized(self, min_size=4000, max_size=None, dry_run=False, limit=None,
                             include_archived=False, hard=False):
         """Split existing oversized active memories into atomic sibling memories.
@@ -1825,11 +1845,14 @@ class Mnemos:
         except (TypeError, ValueError):
             return fail("max_affected and preview_chars must be integers")
 
-        from .storage.sqlite_store import like_escape
-        rows = self.store.find_memories_by_content(
-            self.namespace, project=project, tags=tags,
-            content_pattern=None if use_regex else f"%{like_escape(pattern)}%",
-        )
+        try:
+            with self.store.dry_run() if dry_run else nullcontext():
+                rows = self.store.find_memories_by_content(
+                    self.namespace, project=project, tags=tags,
+                    contains=None if use_regex else pattern,
+                )
+        except DryRunRefused as e:
+            return fail(str(e))
         old_by_id = {r["id"]: r["content"] or "" for r in rows}
 
         def too_many(count, matched):
@@ -2194,6 +2217,7 @@ class Mnemos:
             "archived_index_size": self.store.archived_embed_count(),
         }
 
+    @_dry_run_changes_nothing
     def embed_fill(self, limit: Optional[int] = None, dry_run: bool = False) -> dict:
         """Backfill vectors for active memories that have none.
 
@@ -2225,6 +2249,7 @@ class Mnemos:
         return {"missing": len(rows), "filled": filled, "failed": failed,
                 "dry_run": dry_run}
 
+    @_dry_run_changes_nothing
     def reembed(self, batch_size: int = 64, backup: bool = True,
                 dry_run: bool = False, all_namespaces: bool = False) -> dict:
         """Re-embed this namespace, active and archived, under the current model.

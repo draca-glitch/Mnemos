@@ -12,6 +12,7 @@ layer (MCP server, HTTP server, etc.), never the storage layer.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -52,6 +53,10 @@ class SearchResult:
     source: str = ""  # 'fts', 'vec', 'rerank', etc.
     widened: bool = False  # came from auto-widen pass
     links: list = field(default_factory=list)
+
+
+class DryRunRefused(RuntimeError):
+    """A dry run cannot read the store without changing it."""
 
 
 class MnemosStore(ABC):
@@ -382,14 +387,12 @@ class MnemosStore(ABC):
         namespace: str,
         project: Optional[str] = None,
         tags: Optional[str] = None,
-        content_pattern: Optional[str] = None,
+        contains: Optional[str] = None,
     ) -> list:
         """Find active memories matching content/tags/project filters.
 
-        content_pattern is a LIKE pattern evaluated with ESCAPE '\\' (the
-        caller provides the wildcards and escapes literal %, _ and \\), or
-        None for no content filter. tags is matched literally as a
-        substring. Returns list of dicts with keys:
+        contains is text the content must hold, matched exactly, or None for
+        no content filter. tags is matched literally as a substring. Returns list of dicts with keys:
         id, content. Default implementation returns an empty list.
         """
         return []
@@ -466,6 +469,12 @@ class MnemosStore(ABC):
 
     def abandon_transaction(self) -> None:
         """Roll back whatever a failed step left open. No-op by default."""
+
+    def dry_run(self):
+        """Context manager for a dry run: the store must not change inside it,
+        not even by being opened. Raises DryRunRefused when that cannot be
+        had. No-op by default."""
+        return nullcontext()
 
     # --- Health check (used by doctor()) ---
 
