@@ -6,6 +6,11 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.46.1] - 2026-12-24 (temporal decay follows the age of a memory)
+
+### Fixed
+- **Temporal decay was a constant.** `DAYS_AGE_SQL` had no parentheses, so the FTS ranking term read `exp(-rate * julianday(now) - julianday(then))` and rested on the floor for every memory that was not tagged `evergreen`: `1.5 * DECAY_FLOOR` for all of them, which ranks nothing. The age is parenthesised now, so a memory touched today gets the full 1.5, the boost halves at the half-life (about 46 days episodic, 180 days semantic) and stops at the floor. **Ranking changes** in the FTS leg of search and wherever `RANKING_ORDER_SQL` is used: recently used memories now rank above equally matching old ones, as documented. Vector search and the reranker are untouched. Tests: `tests/test_v1046_1_temporal_decay.py`.
+
 ## [10.46.0] - 2026-12-19 (embedders outside fastembed's catalogue)
 
 ### Added

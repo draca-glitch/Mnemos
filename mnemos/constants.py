@@ -520,7 +520,8 @@ if CML_MODE not in ("on", "off"):
     CML_MODE = "on"
 
 # --- SQL templates (pre-built from constants above, used by SQLiteStore) ---
-DAYS_AGE_SQL = "julianday('now','localtime') - julianday(COALESCE(m.last_accessed, m.created_at))"
+# Parenthesised: callers multiply it by a decay rate.
+DAYS_AGE_SQL = "(julianday('now','localtime') - julianday(COALESCE(m.last_accessed, m.created_at)))"
 
 TEMPORAL_DECAY_SQL = f"""(CASE WHEN m.tags LIKE '%evergreen%' THEN 1.5
     WHEN m.layer = 'semantic' THEN 1.5 * MAX({DECAY_FLOOR}, exp(-{DECAY_RATE_SEMANTIC} * {DAYS_AGE_SQL}))
