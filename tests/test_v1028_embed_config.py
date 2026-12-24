@@ -132,6 +132,7 @@ def test_doctor_flags_dimension_mismatch(tmp_path):
 
 def test_doctor_passes_on_matching_dims(tmp_path):
     m = _mnemos(tmp_path)
+    m.stats()  # plain doctor does not create the store
     report = m.doctor()
     assert not any("dimension mismatch" in i.lower() for i in report["issues"])
     assert any("Vector dimensions" in c for c in report["checks"])

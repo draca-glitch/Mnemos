@@ -22,6 +22,9 @@ import time
 
 from .llm import is_configured as llm_is_configured
 from ..constants import IMPORTANCE_THRESHOLDS
+from ..storage.sqlite_store import (
+    _own_or_joined_tx, _store_archived_embedding_conn, new_op_id, record_history_conn,
+)
 
 SOURCE_KEY = "memory"
 
@@ -116,8 +119,8 @@ def cleanup_scan_cache(conn, execute=True):
             f"SELECT COUNT(*) FROM nli_scan_cache WHERE {where}"
         ).fetchone()[0]
         if count and execute:
-            conn.execute(f"DELETE FROM nli_scan_cache WHERE {where}")
-            conn.commit()
+            with _own_or_joined_tx(conn):
+                conn.execute(f"DELETE FROM nli_scan_cache WHERE {where}")
         return count
     except Exception:
         return 0
@@ -137,6 +140,15 @@ def _vec_join_col(conn):
 
 
 def cleanup_orphan_vectors(conn, execute: bool = True):
+    """See _cleanup_orphan_vectors; one transaction, taken only to write."""
+    found = _cleanup_orphan_vectors(conn, False)
+    if not (found and execute):
+        return found
+    with _own_or_joined_tx(conn):
+        return _cleanup_orphan_vectors(conn, True)
+
+
+def _cleanup_orphan_vectors(conn, execute):
     """Tier-2 aware vector hygiene (v10.7.0).
 
     Vectors for archived memories are MOVED into the archived index
@@ -145,7 +157,6 @@ def cleanup_orphan_vectors(conn, execute: bool = True):
     no longer exists at all (a hard delete). Returns the count of vectors moved
     or removed. Only mutates when execute=True.
     """
-    from ..storage.sqlite_store import _serialize_vec
     status_by_id = {
         r[0]: r[1] for r in conn.execute("SELECT id, status FROM memories").fetchall()
     }
@@ -168,7 +179,6 @@ def cleanup_orphan_vectors(conn, execute: bool = True):
             ).fetchone()
             if vrow and vrow[0] is not None:
                 emb = json.loads(vrow[0])
-                from ..storage.sqlite_store import _store_archived_embedding_conn
                 _store_archived_embedding_conn(conn, source_id, emb,
                                                text_hash=thash, commit=False,
                                                model=emodel, source_key=SOURCE_KEY)
@@ -180,8 +190,6 @@ def cleanup_orphan_vectors(conn, execute: bool = True):
             conn.execute(f"DELETE FROM embed_vec WHERE {join_col} = ?", (meta_id,))
             conn.execute("DELETE FROM embed_meta WHERE id = ?", (meta_id,))
             removed += 1
-    if (moved or removed) and execute:
-        conn.commit()
     return moved + removed
 
 
@@ -197,7 +205,6 @@ def decay_access_counts(conn, execute: bool = True, namespace=None):
     dry run computes the same counts without writing, so a preview never
     silently demotes importance or decays counts on the live store.
     """
-    from ..storage.sqlite_store import new_op_id, record_history_conn
     cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
     base_col = "base_importance" if "base_importance" in cols else "NULL"
     ns_col = "namespace" if "namespace" in cols else "NULL"
@@ -210,8 +217,7 @@ def decay_access_counts(conn, execute: bool = True, namespace=None):
           {where}
     """, args).fetchall()
 
-    decayed = demoted = 0
-    op_id = new_op_id()
+    changes = []
     for mid, count, imp, base, ns in rows:
         new_count = count - 1
         target = imp
@@ -219,20 +225,22 @@ def decay_access_counts(conn, execute: bool = True, namespace=None):
             earned = next((level for thresh, level in IMPORTANCE_THRESHOLDS
                            if new_count >= thresh), base)
             target = min(imp, max(base, earned))
-        if execute:
-            conn.execute("UPDATE memories SET access_count = ? WHERE id = ?", (new_count, mid))
-            if target < imp:
-                new_base = base if target > base else None
-                conn.execute(
-                    "UPDATE memories SET importance = ?, base_importance = ? WHERE id = ?",
-                    (target, new_base, mid))
-                record_history_conn(conn, op_id, "access-decay", ns, mid,
-                                    {"importance": (imp, target),
-                                     "base_importance": (base, new_base)})
-        demoted += target < imp
-        decayed += 1
-    if decayed and execute:
-        conn.commit()
+        changes.append((mid, new_count, imp, target, base, ns))
+    decayed = len(changes)
+    demoted = sum(target < imp for _, _, imp, target, _, _ in changes)
+    if changes and execute:
+        op_id = new_op_id()
+        with _own_or_joined_tx(conn):
+            for mid, new_count, imp, target, base, ns in changes:
+                conn.execute("UPDATE memories SET access_count = ? WHERE id = ?", (new_count, mid))
+                if target < imp:
+                    new_base = base if target > base else None
+                    conn.execute(
+                        "UPDATE memories SET importance = ?, base_importance = ? WHERE id = ?",
+                        (target, new_base, mid))
+                    record_history_conn(conn, op_id, "access-decay", ns, mid,
+                                        {"importance": (imp, target),
+                                         "base_importance": (base, new_base)})
     return decayed, demoted
 
 
@@ -253,8 +261,8 @@ def cleanup_stale_links(conn, execute: bool = True):
         for end in ("source_id", "target_id"))
     try:
         if execute:
-            n = conn.execute(f"DELETE FROM memory_links WHERE {where}").rowcount
-            conn.commit()
+            with _own_or_joined_tx(conn):
+                n = conn.execute(f"DELETE FROM memory_links WHERE {where}").rowcount
         else:
             n = conn.execute(f"SELECT COUNT(*) FROM memory_links WHERE {where}").fetchone()[0]
         return n
@@ -274,8 +282,8 @@ def prune_retrieval_log(conn, execute: bool = True, days: "int | None" = None):
     arg = (f"-{days} days",)
     try:
         if execute:
-            n = conn.execute(f"DELETE FROM retrieval_log WHERE {where}", arg).rowcount
-            conn.commit()
+            with _own_or_joined_tx(conn):
+                n = conn.execute(f"DELETE FROM retrieval_log WHERE {where}", arg).rowcount
         else:
             n = conn.execute(f"SELECT COUNT(*) FROM retrieval_log WHERE {where}", arg).fetchone()[0]
         return n

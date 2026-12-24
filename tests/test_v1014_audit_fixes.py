@@ -115,6 +115,7 @@ class TestH2EmbedMetaBackfill:
 
     def test_doctor_survives_embed_status_failure(self, tmp_path, monkeypatch):
         m = _mnemos(tmp_path)
+        m.stats()  # plain doctor does not create the store
         def _boom():
             raise sqlite3.OperationalError("no such column: text_hash")
         monkeypatch.setattr(m, "embed_status", _boom)

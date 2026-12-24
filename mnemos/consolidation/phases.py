@@ -57,6 +57,7 @@ from .. import nli
 from ..core import protection_reason
 from ..storage.sqlite_store import (
     move_embedding_to_archive_conn, new_op_id, record_history_conn, write_tx as _write_tx,
+    _own_or_joined_tx,
 )
 
 # Relations that record what a memory became. They outlive the archiving of
@@ -1064,24 +1065,24 @@ def store_bridge_insight(conn, mid_a, mid_b, insight, namespace=None):
     # Episodic layer (v10.17.0): bridges are derivative content and earn
     # permanence through retrieval; unretrieved ones decay at the episodic
     # half-life instead of squatting in the semantic tier forever.
-    conn.execute(
-        "INSERT INTO memories (namespace, project, content, tags, importance, "
-        "type, layer, consolidation_lock) "
-        "VALUES (?, 'personal', ?, ?, 5, 'learning', 'episodic', 1)",
-        (namespace or _active_namespace(), content, tag_str),
-    )
-    cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    with _own_or_joined_tx(conn):
+        cid = conn.execute(
+            "INSERT INTO memories (namespace, project, content, tags, importance, "
+            "type, layer, consolidation_lock) "
+            "VALUES (?, 'personal', ?, ?, 5, 'learning', 'episodic', 1)",
+            (namespace or _active_namespace(), content, tag_str),
+        ).lastrowid
     try:
         text = prep_memory_text("personal", content, tag_str,
                                 mem_type="learning", layer="episodic")
         emb = fastembed_embed([text])
         if emb and emb[0]:
-            store_embeddings(conn, [("memory", cid, text_hash(text), emb[0])],
-                             model=embed_model_id())
+            with _own_or_joined_tx(conn):
+                store_embeddings(conn, [("memory", cid, text_hash(text), emb[0])],
+                                 model=embed_model_id())
     except Exception as e:
         log(f"    Warning: bridge #{cid} stored without vector ({e}); "
             "run `mnemos embed-fill`")
-    conn.commit()
     return cid
 
 
@@ -1222,13 +1223,13 @@ def phase_weave(conn, all_embeddings, mem_by_id, is_surge, execute=False,
         if link_type:
             # Store link
             try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO memory_links "
-                    "(source_id, target_id, relation_type, strength) "
-                    "VALUES (?, ?, ?, ?)",
-                    (mid_a, mid_b, link_type, strength),
-                )
-                conn.commit()
+                with _own_or_joined_tx(conn):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_links "
+                        "(source_id, target_id, relation_type, strength) "
+                        "VALUES (?, ?, ?, ?)",
+                        (mid_a, mid_b, link_type, strength),
+                    )
                 stats["links_created"] += 1
                 log(f"    → Link: {link_type} (strength={strength:.2f})")
             except Exception as e:
@@ -1518,11 +1519,11 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
                 continue
         if upserts and execute:
             try:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO nli_scan_cache "
-                    "(pair_min, pair_max, a_hash, b_hash, p_contra) "
-                    "VALUES (?, ?, ?, ?, ?)", upserts)
-                conn.commit()
+                with _own_or_joined_tx(conn):
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO nli_scan_cache "
+                        "(pair_min, pair_max, a_hash, b_hash, p_contra) "
+                        "VALUES (?, ?, ?, ?, ?)", upserts)
             except Exception as e:
                 log(f"  Scan cache write failed ({e}); scores not memoized")
         scored.sort(key=lambda x: x[3], reverse=True)
@@ -1550,16 +1551,14 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
         stats["candidates"] = len(candidates)
         for mid_a, mid_b, cos in candidates:
             log(f"  Queued candidate #{mid_a} x #{mid_b} (sim={cos:.3f})")
-            if execute:
-                conn.execute(
+        if execute and candidates:
+            with _own_or_joined_tx(conn):
+                conn.executemany(
                     "INSERT OR IGNORE INTO memory_links "
                     "(source_id, target_id, relation_type, strength) "
                     "VALUES (?, ?, 'contradiction-candidate', ?)",
-                    (mid_a, mid_b, round(min(cos, 0.99), 3)),
-                )
-                stats["queued"] += 1
-        if execute:
-            conn.commit()
+                    [(a, b, round(min(cos, 0.99), 3)) for a, b, cos in candidates])
+            stats["queued"] = len(candidates)
         log(f"Phase 4 done (queue mode): {stats['queued']} candidates queued "
             "for the LLM tier")
         return stats
@@ -1577,25 +1576,24 @@ def phase_contradict(conn, mergeable_embeddings, mem_by_id, is_surge,
             "WHERE l.relation_type = 'contradiction-candidate' "
             "AND a.namespace = ? AND b.namespace = ?", (namespace, namespace)
         ).fetchall()
-        for s, t, strength, alive in rows:
-            if execute and not alive:
-                conn.execute(
-                    "DELETE FROM memory_links WHERE relation_type = "
-                    "'contradiction-candidate' AND source_id = ? AND target_id = ?",
-                    (s, t),
-                )
+        for s, t, strength, _alive in rows:
             if s in mem_by_id and t in mem_by_id:
                 # strength holds the finder cosine (queue insert stores
                 # round(min(cos, 0.99), 3)); reuse it so the consumed pair
                 # reports its real sim instead of a 1.0 stub.
                 queued_pairs.append((s, t, float(strength) if strength is not None else 1.0))
-        if execute and rows:
-            conn.commit()
+        dead = [(s, t) for s, t, _, alive in rows if not alive]
+        if execute and dead:
+            with _own_or_joined_tx(conn):
+                conn.executemany(
+                    "DELETE FROM memory_links WHERE relation_type = "
+                    "'contradiction-candidate' AND source_id = ? AND target_id = ?", dead)
         if queued_pairs:
             log(f"  Consuming {len(queued_pairs)} queued candidates from "
                 "earlier zero-LLM runs")
     except Exception as e:
-        log(f"  Queue read failed ({e}); continuing with fresh candidates")
+        log(f"  Queue read or cleanup failed ({e}); continuing with "
+            f"{len(queued_pairs)} queued and the fresh candidates")
 
     seen_pairs = {tuple(sorted((a, b))) for a, b, _ in queued_pairs}
     candidates = queued_pairs + [
@@ -1875,25 +1873,24 @@ def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False, namespace=N
     tag_str = f"synthesized,nyx-cycle,src:nyx-{time.strftime('%Y-%m-%d')}"
     source_ids_json = json.dumps(packet_ids)
 
-    for insight in insights:
-        cur = conn.execute(
-            "INSERT INTO memories (namespace, project, content, tags, importance, "
-            "type, layer, consolidation_lock) "
-            "VALUES (?, 'personal', ?, ?, 5, 'learning', 'semantic', 1)",
-            (namespace, insight, tag_str),
-        )
-        new_memory_id = cur.lastrowid
-        # Link the new insight memory to the source packet via nyx_insights
-        conn.execute(
-            "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, "
-            "consolidation_type) VALUES (?, ?, 'synthesis', 'synthesis')",
-            (new_memory_id, source_ids_json),
-        )
-        stats["insights_generated"] += 1
-        log(f"  Insight: {insight[:100]}")
-
     if insights:
-        conn.commit()
+        with _own_or_joined_tx(conn):
+            for insight in insights:
+                new_memory_id = conn.execute(
+                    "INSERT INTO memories (namespace, project, content, tags, importance, "
+                    "type, layer, consolidation_lock) "
+                    "VALUES (?, 'personal', ?, ?, 5, 'learning', 'semantic', 1)",
+                    (namespace, insight, tag_str),
+                ).lastrowid
+                # Link the new insight memory to the source packet via nyx_insights
+                conn.execute(
+                    "INSERT INTO nyx_insights (memory_id, source_ids, insight_type, "
+                    "consolidation_type) VALUES (?, ?, 'synthesis', 'synthesis')",
+                    (new_memory_id, source_ids_json),
+                )
+        for insight in insights:
+            stats["insights_generated"] += 1
+            log(f"  Insight: {insight[:100]}")
 
         # Embed new insights
         for row in conn.execute(
@@ -1909,11 +1906,11 @@ def phase_synthesize(conn, all_embeddings, mem_by_id, execute=False, namespace=N
                 emb = fastembed_embed([text])
                 if emb and emb[0]:
                     thash = text_hash(text)
-                    store_embeddings(conn, [("memory", row[0], thash, emb[0])],
-                                     model=embed_model_id())
+                    with _own_or_joined_tx(conn):
+                        store_embeddings(conn, [("memory", row[0], thash, emb[0])],
+                                         model=embed_model_id())
             except Exception as e:
                 log(f"  Warning: embedding failed for insight #{row[0]}: {e}")
-        conn.commit()
 
     log(f"Phase 5 done: {stats['insights_generated']} insights generated "
         f"from {stats['packet_size']} memories")

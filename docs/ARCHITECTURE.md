@@ -88,7 +88,7 @@ Vectors live in a two-tier sqlite-vec layout:
 
 ### Store self-check: `mnemos doctor`
 
-`mnemos doctor` runs a read-only health check over the store and reports issues without mutating anything; `mnemos doctor --migrate` applies the safe, reversible repairs behind an automatic pre-migration backup (the backup path is returned so a caller can roll back). Each repair is its own transaction; on a locked database the report names the lock and the step, and the run can be repeated (10.47.1). It verifies, in order:
+`mnemos doctor` runs a read-only health check over the store and reports issues without mutating anything, an older schema included (10.47.2); `mnemos doctor --migrate` applies the safe, reversible repairs. When the schema changes, it is backed up first, with the old schema, and nothing is migrated if that fails (the backup path is returned so a caller can roll back). Each repair is its own transaction; on a locked database the report names the lock and the step, and the run can be repeated (10.47.1). It verifies, in order:
 
 - **Integrity** (`PRAGMA quick_check`) first, before any read that assumes a sane btree, catching page/btree corruption from an unsafe copy of a live WAL-mode DB.
 - **Schema drift**: the required `memories` columns and the v10.2+ auxiliary tables (`retrieval_log`, `tool_usage`, `consolidation_log`, `nyx_state`); `--migrate` backfills via `init_schema`.

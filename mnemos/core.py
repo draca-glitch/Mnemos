@@ -2381,6 +2381,27 @@ class Mnemos:
         return self.store.get_embed_coverage(self.namespace)
 
     def doctor(self, migrate: bool = False) -> dict:
+        """_doctor() on the store as it is. Without migrate nothing on disk
+        changes: a store with an older schema is reported and not migrated."""
+        if migrate or not self.store.supports_maintenance:
+            return self._doctor(migrate)
+        try:
+            with self.store.dry_run():
+                return self._doctor(False)
+        except DryRunRefused as e:
+            issue = (f"The store has an older schema and lacks {', '.join(e.missing)}. Nothing was "
+                     "changed and no other check ran. Run `mnemos doctor --migrate` to back it up "
+                     "and migrate it") if e.missing else (
+                f"There is no store at {self.store.db_path}; nothing was created. MNEMOS_DB is "
+                "probably pointing at the wrong file, unless this is a brand-new store")
+        except sqlite3.OperationalError as e:
+            if describe_db_error(e) == str(e):
+                raise
+            issue = f"Health check failed: {describe_db_error(e)}"
+        return {"namespace": self.namespace, "checks": [], "issues": [issue],
+                "migrations_applied": [], "status": "issues_detected"}
+
+    def _doctor(self, migrate) -> dict:
         """Health check + optional self-repair. Sanity-checks the store and
         reports issues; when `migrate=True`, safely applies migrations for
         detected schema drift with an automatic pre-migration DB backup.
@@ -2412,6 +2433,8 @@ class Mnemos:
                 raise
             step_failed("Health check failed", e)
             report["status"] = "issues_detected"
+            return report
+        if "status" in report:
             return report
 
         # --- Embedding coverage ---

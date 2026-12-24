@@ -31,6 +31,7 @@ def _seed(m, namespace, mid=1, status="active"):
 class TestDoctorEmptyStore:
     def test_completely_empty_store_is_flagged(self, tmp_path):
         m = _mnemos(tmp_path)
+        m.stats()  # plain doctor does not create the store
         report = m.doctor()
         flagged = [i for i in report["issues"] if "empty" in i.lower()]
         assert flagged, f"no empty-store issue in {report['issues']}"

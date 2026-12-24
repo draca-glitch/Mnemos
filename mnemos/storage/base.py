@@ -56,7 +56,12 @@ class SearchResult:
 
 
 class DryRunRefused(RuntimeError):
-    """A dry run cannot read the store without changing it."""
+    """A dry run cannot read the store without changing it. `missing` names
+    the tables and columns an older schema lacks; empty when there is no store."""
+
+    def __init__(self, message, missing=()):
+        super().__init__(message)
+        self.missing = list(missing)
 
 
 class MnemosStore(ABC):
@@ -484,7 +489,8 @@ class MnemosStore(ABC):
         Returns dict with keys: checks (list of str), issues (list of str),
         migrations_applied (list of str). The core layer adds its own
         checks (coherence, provenance) on top of this. Default
-        implementation returns an empty report.
+        implementation returns an empty report. A report with a "status"
+        is final: doctor() runs no further check or repair.
         """
         return {"checks": [], "issues": [], "migrations_applied": []}
 

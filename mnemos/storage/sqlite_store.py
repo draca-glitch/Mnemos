@@ -302,11 +302,6 @@ def _log_match(query):
     return f"(query = ? OR substr(query, -{len(key)}) = ?)", (query, key)
 
 
-def like_escape(text):
-    """Escape LIKE wildcards so caller text matches literally (ESCAPE '\\')."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _create_private(path):
     """Create a new database file 0600 before SQLite opens it; SQLite gives
     its -wal and -shm files the mode of the main file."""
@@ -396,7 +391,7 @@ def _ensure_vec_db(path, dims=FASTEMBED_DIMS):
     return conn
 
 
-def _schema_objects(conn):
+def _tables(conn):
     """Names of the tables, without those SQLite and the virtual tables keep
     for themselves."""
     tables = {r[0]: r[1] or "" for r in conn.execute(
@@ -484,28 +479,36 @@ class SQLiteStore(MnemosStore):
                 # Not kept: the next command needs a migrated connection.
                 self.close()
 
-    def _open_unmigrated(self):
+    def _connect_unmigrated(self):
         import sqlite_vec
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _open_unmigrated(self):
         if not os.path.exists(self.db_path):
             raise DryRunRefused(f"dry run refused: there is no store at {self.db_path}, "
                                 "and a dry run does not create one")
         leftover_wal = os.path.exists(os.path.realpath(self.db_path) + "-wal")
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect_unmigrated()
         try:
             if leftover_wal and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
                 # Python 3.12. Closing would write the WAL into the main file.
                 conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             conn.execute("PRAGMA query_only=ON")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.enable_load_extension(True)
-            sqlite_vec.load(conn)
-            missing = self._missing_schema(conn)
+            missing, _ = self._schema_gaps(conn)
             if missing:
                 raise DryRunRefused(
                     f"dry run refused: {self.db_path} has an older schema and lacks "
                     f"{', '.join(missing)}. Nothing was changed. Any normal command, for example "
                     "`mnemos stats`, migrates the store when it opens it (copy the file first if "
-                    "you want to keep it as it is); then repeat the dry run")
+                    "you want to keep it as it is); then repeat the dry run", missing)
         except BaseException:
             conn.close()
             raise
@@ -514,17 +517,21 @@ class SQLiteStore(MnemosStore):
         self._adopt_embed_config(conn)
         return conn
 
-    def _missing_schema(self, conn):
-        """The tables and columns that opening the store normally would add.
-        Missing indexes and old triggers do not hinder reading."""
+    def _schema_gaps(self, conn):
+        """What opening the store normally would change, as (missing,
+        outdated). Without the missing tables and columns it cannot be read;
+        indexes and triggers do not hinder reading."""
+        named = lambda c: {(r[0], r[1]) for r in c.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('index', 'trigger') "
+            "AND sql IS NOT NULL")}
         ref = SQLiteStore(db_path=":memory:")
         ref._conn = _ensure_vec_db(":memory:")
         try:
             ref.init_schema()
-            tables = _schema_objects(ref._conn)
+            tables, objects = _tables(ref._conn), named(ref._conn)
         finally:
             ref.close()
-        have = _schema_objects(conn)
+        have = _tables(conn)
         missing = [f"table {name}" for name in sorted(tables - have)]
         added = {"memories": [col for col, _ in self._MEMORIES_BACKFILL],
                  "embed_meta": _META_BACKFILL, "embed_meta_arch": _META_BACKFILL,
@@ -533,7 +540,18 @@ class SQLiteStore(MnemosStore):
             if table in have:
                 present = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
                 missing += [f"column {table}.{col}" for col in cols if col not in present]
-        return missing
+        outdated = [f"{kind} {name}" for kind, name in sorted(objects - named(conn))]
+        if self._unguarded_update_trigger(conn):
+            outdated.append("trigger memories_au")
+        outdated += [f"legacy trigger {name}" for name in self._legacy_fts_triggers(conn)]
+        return missing, outdated
+
+    @staticmethod
+    def _unguarded_update_trigger(conn):
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
+        ).fetchone()
+        return bool(row) and "WHEN" not in row[0].upper().split("BEGIN")[0]
 
     def _adopt_embed_config(self, conn):
         """Pin the embedder to whatever this store's vectors were built with.
@@ -693,9 +711,12 @@ class SQLiteStore(MnemosStore):
         backup at dest_path. Resolves dest to an absolute path and creates the
         parent dir if missing. Returns the absolute path written.
         """
+        return self._snapshot(self._get_conn(), dest_path)
+
+    @staticmethod
+    def _snapshot(conn, dest_path):
         dest_path = os.path.abspath(dest_path)
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        conn = self._get_conn()
         conn.commit()  # VACUUM requires no open transaction
         tmp = dest_path + ".tmp"
         if os.path.exists(tmp):
@@ -821,10 +842,7 @@ class SQLiteStore(MnemosStore):
         # every read, i.e. a full FTS reindex per read. Upgrade in place when
         # an existing DB still carries the unguarded trigger (CREATE TRIGGER
         # IF NOT EXISTS would silently keep it).
-        existing_au = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memories_au'"
-        ).fetchone()
-        if existing_au and "WHEN" not in existing_au[0].upper().split("BEGIN")[0]:
+        if self._unguarded_update_trigger(conn):
             conn.execute("DROP TRIGGER memories_au")
         conn.execute("""
             CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories
@@ -991,6 +1009,8 @@ class SQLiteStore(MnemosStore):
         rank=1 makes FTS5 compare the index with the content table; a row
         count cannot differ, it is read from the content table itself. Raises
         when the check could not run (database locked or read-only)."""
+        # Written as an INSERT, but it changes nothing: allowed in a dry run.
+        conn.execute("PRAGMA query_only=OFF")
         try:
             conn.execute(
                 "INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)")
@@ -1002,6 +1022,8 @@ class SQLiteStore(MnemosStore):
         finally:
             if conn.in_transaction:
                 conn.rollback()
+            if self._dry_run:
+                conn.execute("PRAGMA query_only=ON")
 
     def store_memory(self, memory: Memory, embedding: Optional[list] = None,
                      text_hash: Optional[str] = None) -> int:
@@ -2146,8 +2168,10 @@ class SQLiteStore(MnemosStore):
             # search pattern with commas so the LIKE query only matches the
             # intended tag atom. Previous `LIKE '%foo%'` matched tags like
             # 'unnamed' when user asked for 'name' - substring leak.
-            where += " AND (',' || tags || ',') LIKE ? ESCAPE '\\'"
-            params.append(f"%,{like_escape(tags)},%")
+            # Bytes, as for the content below; lower() folds ASCII like LIKE.
+            where += (" AND instr(CAST(lower(',' || tags || ',') AS BLOB), "
+                      "CAST(lower(?) AS BLOB)) > 0")
+            params.append(f",{tags},")
         if contains:
             # Compared as bytes: SQLite's LIKE stops at a NUL, which rows
             # written before 10.47.0 may hold.
@@ -2321,14 +2345,55 @@ class SQLiteStore(MnemosStore):
 
     # --- Health check (used by doctor) ---
 
+    def _back_up_before_opening(self, report):
+        """Snapshot a store that is not open yet and that opening would
+        change. Returns what will change."""
+        if self._conn is not None or not os.path.exists(self.db_path):
+            return []
+        conn = self._connect_unmigrated()
+        try:
+            missing, outdated = self._schema_gaps(conn)
+            if missing or outdated:
+                dest = f"{self.db_path}.bak-pre-doctor-migrate-{time.strftime('%Y%m%d-%H%M%S')}"
+                report["backup"] = self._snapshot(conn, dest)
+        finally:
+            conn.close()
+        return missing + outdated
+
     def health_check(self, namespace: str, migrate: bool = False) -> dict:
-        conn = self._get_conn()
         report = {
             "namespace": namespace,
             "checks": [],
             "issues": [],
             "migrations_applied": [],
         }
+
+        def stop(issue):
+            report["issues"].append(issue)
+            report["status"] = "issues_detected"
+            return report
+
+        changes = []
+        if migrate:
+            try:
+                changes = self._back_up_before_opening(report)
+            except (sqlite3.Error, OSError) as e:
+                return stop(f"Backup failed; nothing was migrated: {describe_db_error(e)}")
+        try:
+            conn = self._get_conn()
+        except sqlite3.Error as e:
+            if "backup" not in report:
+                raise
+            return stop(f"Migration failed: {describe_db_error(e)}")
+        if changes:
+            report["migrations_applied"].append(f"Updated the schema: {', '.join(changes)}")
+        elif not migrate:
+            outdated = [o for o in self._schema_gaps(conn)[1] if o not in {
+                f"legacy trigger {name}" for name in self._LEGACY_FTS_TRIGGERS}]
+            if outdated:
+                report["issues"].append(
+                    f"Schema needs an update: {', '.join(outdated)}. Run `mnemos doctor "
+                    "--migrate` to back up the store and apply it")
 
         # --- Integrity check (FIRST, before any read that assumes a sane btree) ---
         # Catches page/btree corruption, e.g. from an unsafe file copy of a live
@@ -2410,8 +2475,7 @@ class SQLiteStore(MnemosStore):
                 f"Missing aux tables: {sorted(missing_tables)}")
 
         # --- Backup before migrations ---
-        if migrate and (missing_cols or missing_tables) and \
-                hasattr(self, "db_path"):
+        if migrate and (missing_cols or missing_tables) and "backup" not in report:
             src = self.db_path
             ts = time.strftime("%Y%m%d-%H%M%S")
             backup = f"{src}.bak-pre-doctor-migrate-{ts}"
@@ -2419,9 +2483,7 @@ class SQLiteStore(MnemosStore):
                 self.backup(backup)
                 report["backup"] = backup
             except Exception as e:
-                report["issues"].append(
-                    f"Backup failed; aborting migrations: {e}")
-                migrate = False
+                return stop(f"Backup failed; nothing was migrated: {describe_db_error(e)}")
 
         # --- Column migration ---
         if migrate and missing_cols:
