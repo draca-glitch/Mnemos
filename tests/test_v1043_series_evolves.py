@@ -44,7 +44,7 @@ class TestSeriesKey:
     def test_numbered_items_stay_distinct(self):
         a = _series_key("D:HIBANA D-16 (Mikael 2026-10-27 08:41) ...")
         b = _series_key("D:HIBANA D-22 (Mikael 2026-10-28 13:25) ...")
-        assert a[1] == "hibana d 16" and b[1] == "hibana d 22"
+        assert a[1] == "hibana d 16 mikael" and b[1] == "hibana d 22 mikael"
 
     def test_no_date_is_not_a_series(self):
         assert _series_key("F:Model Y Standard wheel spec for winter") is None

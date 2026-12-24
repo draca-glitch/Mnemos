@@ -16,13 +16,16 @@ Recommended for personal/small-team deployments up to ~10K memories on SSD,
 ~5K on HDD. Beyond that, use QdrantStore or PostgresStore.
 """
 
+import bisect
 import json
 import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
+import re
 import struct
 import sys
+import time
 from typing import Optional
 
 from .base import MnemosStore, Memory, SearchResult
@@ -165,6 +168,46 @@ def move_embedding_to_archive_conn(conn, mid, source_key="memory"):
 def move_embedding_to_active_conn(conn, mid, source_key="memory"):
     """Archived index -> active index, for a memory that is restored."""
     return _move_embedding_conn(conn, mid, "archived", "active", source_key)
+
+
+_SNIPPET_MAX_TOKENS = 64  # FTS5's own limit for snippet()
+
+
+def _cut_highlighted(text, chars):
+    """The window of about `chars` characters that holds the most ⟪marked⟫
+    matches, cut at whitespace, markers not counted."""
+    plain, marks, pos = [], [], 0
+    for i, part in enumerate(re.split(r"⟪(.*?)⟫", text, flags=re.DOTALL)):
+        if i % 2:
+            marks.append((pos, pos + len(part)))
+        plain.append(part)
+        pos += len(part)
+    body = "".join(plain)
+    if len(body) <= chars:
+        return text
+    lead = chars // 8
+    starts, ends = [a for a, _ in marks], [b for _, b in marks]
+    start, best = 0, -1
+    for first, _ in marks:
+        lo = max(0, min(first - lead, len(body) - chars))
+        inside = bisect.bisect_right(ends, lo + chars) - bisect.bisect_left(starts, lo)
+        if inside > best:
+            start, best = lo, inside
+    end = start + chars
+    anchor = next((m for m in marks if m[0] >= start), None)
+    if start:
+        space = re.compile(r"\s").search(body, start, anchor[0] if anchor else end)
+        start = space.end() if space else start
+    if end < len(body):
+        space = max(body.rfind(" ", start, end), body.rfind("\n", start, end))
+        end = space if space > (anchor[1] if anchor else start) else end
+    out, at = [], start
+    for a, b in marks:
+        if a >= start and b <= end:
+            out += [body[at:a], "⟪", body[a:b], "⟫"]
+            at = b
+    out.append(body[at:end])
+    return ("… " if start else "") + "".join(out) + (" …" if end < len(body) else "")
 
 
 def like_escape(text):
@@ -600,6 +643,7 @@ class SQLiteStore(MnemosStore):
                 VALUES (new.id, new.content, new.project, new.tags);
             END
         """)
+        self._drop_legacy_fts_triggers(conn)
         # Memory links (relationships)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS memory_links (
@@ -712,6 +756,56 @@ class SQLiteStore(MnemosStore):
         conn.commit()
 
     # --- CRUD ---
+
+    _LEGACY_FTS_TRIGGERS = ("mem_ai", "mem_ad", "mem_au")
+
+    def _legacy_fts_triggers(self, conn):
+        ph = ",".join("?" for _ in self._LEGACY_FTS_TRIGGERS)
+        return [r[0] for r in conn.execute(
+            f"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN ({ph})",
+            self._LEGACY_FTS_TRIGGERS).fetchall()]
+
+    def _drop_legacy_fts_triggers(self, conn):
+        """Remove the FTS triggers of the pre-Mnemos server and repair the index.
+
+        Next to memories_ai/ad/au they index every write twice, and each
+        delete then takes tokens out of the index that belong to other rows.
+        Drop first, rebuild second: a rebuild while both sets exist counts
+        every row twice."""
+        if not self._legacy_fts_triggers(conn):
+            return
+        if conn.in_transaction:
+            conn.commit()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            legacy = self._legacy_fts_triggers(conn)
+            for name in legacy:
+                conn.execute(f"DROP TRIGGER {name}")
+            if legacy:
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            conn.commit()
+        except sqlite3.Error as e:
+            if conn.in_transaction:
+                conn.rollback()
+            print(f"Mnemos: could not remove the legacy FTS triggers ({e}); "
+                  "run `mnemos doctor`", file=sys.stderr)
+
+    def _fts_problem(self, conn):
+        """None when the FTS index matches the memories table, else why not.
+        rank=1 makes FTS5 compare the index with the content table; a row
+        count cannot differ, it is read from the content table itself. Raises
+        when the check could not run (database locked or read-only)."""
+        try:
+            conn.execute(
+                "INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)")
+            return None
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.DatabaseError as e:
+            return str(e)
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
 
     def store_memory(self, memory: Memory, embedding: Optional[list] = None,
                      text_hash: Optional[str] = None) -> int:
@@ -1157,11 +1251,23 @@ class SQLiteStore(MnemosStore):
     def search_vec(self, embedding, namespace=None, project=None, subcategory=None,
                    layer=None, type_filter=None, status="active", valid_only=True,
                    limit=50):
-        return self._search_vec_filtered(
-            embedding, namespace=namespace, project=project,
-            subcategory=subcategory, layer=layer, type_filter=type_filter,
-            status=status, valid_only=valid_only, limit=limit,
-        )
+        """KNN by distance. Archiving moves a vector into the archived index,
+        so any status but "active" reads both indexes."""
+        def knn(archived):
+            return self._search_vec_filtered(
+                embedding, namespace=namespace, project=project,
+                subcategory=subcategory, layer=layer, type_filter=type_filter,
+                status=status, valid_only=valid_only, limit=limit, archived=archived)
+
+        if status == "active":
+            return knn(False)
+        best = dict(knn(False))
+        # An archived index of another width needs `reindex-archived --rebuild`,
+        # which doctor reports; the active hits are still valid.
+        if self.get_arch_vec_dims() == len(embedding):
+            for mid, distance in knn(True):
+                best[mid] = min(distance, best.get(mid, distance))
+        return sorted(best.items(), key=lambda hit: (hit[1], hit[0]))[:limit]
 
     def _search_vec_filtered(self, embedding, namespace=None, project=None,
                              subcategory=None, layer=None, type_filter=None,
@@ -1633,7 +1739,8 @@ class SQLiteStore(MnemosStore):
         Uses SQLite's built-in snippet() function which returns a window
         around the match with configurable token count. Memories that
         don't match the FTS query are absent from the result (caller
-        should fall back to content head).
+        should fall back to content head). snippet() stops at 64 tokens, so a
+        larger budget is cut from the highlighted full text instead.
         """
         if not ids:
             return {}
@@ -1643,13 +1750,16 @@ class SQLiteStore(MnemosStore):
         if not fts_query:
             return {}
         # snippet() token count is approximate. ~6 chars/token average.
-        tokens = max(8, min(64, chars // 6))
+        tokens = max(8, min(_SNIPPET_MAX_TOKENS, chars // 6))
+        wide = chars > _SNIPPET_MAX_TOKENS * 6
+        extract = ("highlight(memories_fts, 0, '⟪', '⟫')" if wide else
+                   f"snippet(memories_fts, 0, '⟪', '⟫', ' … ', {tokens})")
         ph = ",".join("?" for _ in ids)
         params = [fts_query] + list(ids) + [self.namespace]
         try:
             rows = conn.execute(
                 f"""SELECT fts.rowid AS id,
-                           snippet(memories_fts, 0, '⟪', '⟫', ' … ', {tokens}) AS snip
+                           {extract} AS snip
                     FROM memories_fts fts
                     JOIN memories m ON m.id = fts.rowid
                     WHERE memories_fts MATCH ? AND fts.rowid IN ({ph})
@@ -1658,7 +1768,11 @@ class SQLiteStore(MnemosStore):
             ).fetchall()
         except sqlite3.OperationalError:
             return {}
-        return {r["id"]: r["snip"] for r in rows if r["snip"]}
+        def cut(text):
+            # 64 tokens can be any length when there is no whitespace.
+            return _cut_highlighted(text, chars) if wide or len(text) > 2 * chars + 100 else text
+
+        return {r["id"]: cut(r["snip"]) for r in rows if r["snip"]}
 
     # --- Oversized memory remediation (v10.8.0) ---
 
@@ -1721,7 +1835,9 @@ class SQLiteStore(MnemosStore):
         rows = conn.execute(
             "SELECT id, content, project FROM memories "
             "WHERE status='active' AND namespace=? AND project=? "
-            "AND content LIKE ? LIMIT ?",
+            "AND content LIKE ? "
+            "AND (valid_until IS NULL OR valid_until > date('now', 'localtime')) "
+            "AND (valid_from IS NULL OR valid_from <= date('now', 'localtime')) LIMIT ?",
             (namespace, project, pattern, limit),
         ).fetchall()
         return [
@@ -1932,6 +2048,23 @@ class SQLiteStore(MnemosStore):
 
     # --- Embedding backfill (used by embed_fill) ---
 
+    def namespaces(self) -> list:
+        """Every namespace that holds memories, archived ones included."""
+        return [r[0] for r in self._get_conn().execute(
+            "SELECT DISTINCT namespace FROM memories ORDER BY namespace").fetchall()]
+
+    def get_memory_ids(self, namespace: str, status: str) -> list:
+        return [r[0] for r in self._get_conn().execute(
+            "SELECT id FROM memories WHERE namespace = ? AND status = ? ORDER BY id",
+            (namespace, status)).fetchall()]
+
+    def get_embed_inputs(self, ids: list, status: str) -> dict:
+        """{id: fields the embedding text is made of}, whatever the namespace."""
+        ph = ",".join("?" for _ in ids)
+        return {r["id"]: dict(r) for r in self._get_conn().execute(
+            f"SELECT id, project, content, tags, type, layer FROM memories "
+            f"WHERE id IN ({ph}) AND status = ? ORDER BY id", [*ids, status]).fetchall()}
+
     def get_unembedded_memories(
         self,
         namespace: str,
@@ -2094,7 +2227,6 @@ class SQLiteStore(MnemosStore):
         # --- Backup before migrations ---
         if migrate and (missing_cols or missing_tables) and \
                 hasattr(self, "db_path"):
-            import time
             src = self.db_path
             ts = time.strftime("%Y%m%d-%H%M%S")
             backup = f"{src}.bak-pre-doctor-migrate-{ts}"
@@ -2136,32 +2268,36 @@ class SQLiteStore(MnemosStore):
                 report["issues"].append(f"Table migration failed: {e}")
 
         # --- FTS sanity ---
-        mem_count = conn.execute(
-            "SELECT COUNT(*) FROM memories").fetchone()[0]
+        legacy = self._legacy_fts_triggers(conn)
+        if legacy:
+            report["issues"].append(
+                f"Legacy FTS triggers present: {legacy}; every write is indexed twice")
+        problem = checked = None
         try:
-            fts_count = conn.execute(
-                "SELECT COUNT(*) FROM memories_fts").fetchone()[0]
-            if mem_count != fts_count:
-                report["issues"].append(
-                    f"FTS index out of sync: {mem_count} memories "
-                    f"vs {fts_count} FTS rows")
-                if migrate:
-                    try:
-                        conn.execute(
-                            "INSERT INTO memories_fts(memories_fts) "
-                            "VALUES('rebuild')")
-                        conn.commit()
-                        new_count = conn.execute(
-                            "SELECT COUNT(*) FROM memories_fts"
-                        ).fetchone()[0]
-                        report["migrations_applied"].append(
-                            f"Rebuilt FTS index ({new_count} rows)")
-                    except Exception as e:
-                        report["issues"].append(f"FTS rebuild failed: {e}")
-            else:
-                report["checks"].append(f"FTS index synced ({fts_count} rows)")
-        except Exception as e:
-            report["issues"].append(f"FTS check failed: {e}")
+            problem = self._fts_problem(conn)
+            checked = True
+        except sqlite3.OperationalError as e:
+            report["issues"].append(f"FTS check could not run: {e}")
+        if problem and migrate:
+            try:
+                if "backup" not in report:
+                    dest = f"{self.db_path}.bak-pre-fts-rebuild-{time.strftime('%Y%m%d-%H%M%S')}"
+                    report["backup"] = self.backup(dest) or dest
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                conn.commit()
+                problem = self._fts_problem(conn)
+                if not problem:
+                    report["migrations_applied"].append("Rebuilt FTS index")
+            except Exception as e:
+                if conn.in_transaction:
+                    conn.rollback()
+                report["issues"].append(f"FTS rebuild failed: {e}")
+        if problem:
+            report["issues"].append(
+                f"FTS index out of sync with the memories table ({problem}); "
+                "`mnemos doctor --migrate` rebuilds it")
+        elif checked:
+            report["checks"].append("FTS index matches the memories table (integrity-check)")
 
         # --- Re-check issues post-migration ---
         if migrate and report["migrations_applied"]:

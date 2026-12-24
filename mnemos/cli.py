@@ -214,7 +214,8 @@ def cmd_embed_status(mnemos, args):
 
 
 def cmd_reindex_archived(mnemos, args):
-    print(json.dumps(mnemos.reindex_archived(rebuild=args.rebuild),
+    print(json.dumps(mnemos.reindex_archived(rebuild=args.rebuild,
+                                             all_namespaces=args.all_namespaces),
                      indent=2, ensure_ascii=False))
 
 
@@ -254,7 +255,8 @@ def cmd_settings(mnemos, args):
 def cmd_reembed(mnemos, args):
     result = mnemos.reembed(batch_size=args.batch_size,
                             backup=not args.no_backup,
-                            dry_run=args.dry_run)
+                            dry_run=args.dry_run,
+                            all_namespaces=args.all_namespaces)
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
@@ -548,8 +550,10 @@ def main(argv=None):
     p = sub.add_parser("reindex-archived",
                        help="Backfill the tier-2 archived vector index (embed all archived memories)")
     p.add_argument("--rebuild", action="store_true",
-                   help="Drop and recreate the archived index at the effective width first "
-                        "(required after a model/dimension switch; backfill alone cannot repair one)")
+                   help="Re-embed every archived memory (required after a model/dimension "
+                        "switch; backfill alone cannot repair one)")
+    p.add_argument("--all-namespaces", action="store_true",
+                   help="With --rebuild: every namespace in the store, needed when the width changes")
     p.set_defaults(fn=cmd_reindex_archived)
 
     # embed-fill
@@ -570,11 +574,14 @@ def main(argv=None):
 
     # reembed
     p = sub.add_parser("reembed",
-                       help="Rebuild the whole active vector index under the current model/dims "
+                       help="Re-embed this namespace, active and archived, under the current model/dims "
                             "(use after switching MNEMOS_EMBED_MODEL; embed-fill cannot do this)")
     p.add_argument("--batch-size", type=int, default=64, help="Memories per embedding batch")
     p.add_argument("--no-backup", action="store_true",
                    help="Skip the pre-rebuild snapshot (not recommended)")
+    p.add_argument("--all-namespaces", action="store_true",
+                   help="Every namespace in the store; required when the vector width changes "
+                        "and the store holds more than one")
     p.add_argument("--dry-run", action="store_true",
                    help="Report what would be rebuilt without touching the index")
     p.set_defaults(fn=cmd_reembed)

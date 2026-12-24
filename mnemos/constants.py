@@ -67,7 +67,6 @@ CONTRADICTION_VEC_THRESHOLD = 0.35
 # the dates carry the decision and the distance only keeps strangers out.
 SERIES_EVOLVES_MAX_DISTANCE = float(
     os.environ.get("MNEMOS_SERIES_EVOLVES_MAX_DISTANCE", "0.50"))
-SERIES_KEY_TOKENS = 3
 CONTRADICTION_RERANK_MIN = 0.35    # below: skip entirely
 CONTRADICTION_RERANK_HIGH = 0.60   # above: likely contradicts; between: relates
 

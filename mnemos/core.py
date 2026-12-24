@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from .storage.base import MnemosStore, Memory
@@ -37,7 +37,7 @@ from . import nli
 from .constants import (
     HYBRID_MIN_MEMORIES, IMPORTANCE_THRESHOLDS, VEC_DEDUP_MAX_DISTANCE,
     DEDUP_RERANK_THRESHOLD, CONTRADICTION_VEC_THRESHOLD,
-    SERIES_EVOLVES_MAX_DISTANCE, SERIES_KEY_TOKENS,
+    SERIES_EVOLVES_MAX_DISTANCE,
     CONTRADICTION_RERANK_MIN, CONTRADICTION_RERANK_HIGH,
     DEFAULT_NAMESPACE, DEFAULT_ENABLE_RERANK, DEFAULT_RETRIEVAL_LOG,
     DEFAULT_CONTRADICT_MODE, DEDUP_CONFIRM_DEFAULT,
@@ -98,13 +98,20 @@ _ISO_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?
 
 
 def _check_iso(value, field):
-    """None/"" -> None; an ISO date or date-time string -> itself; else ValueError."""
+    """None/"" -> None; an ISO date or date-time -> a date; else ValueError.
+
+    Validity is compared day by day, so a time part cannot be honoured.
+    valid_until with a time becomes the next day: the memory stays visible
+    through the day named instead of vanishing at its start."""
     if value is None or value == "":
         return None
     if isinstance(value, str) and _ISO_VALUE_RE.match(value.strip()):
         try:
-            datetime.fromisoformat(value.strip())
-            return value.strip()
+            moment = datetime.fromisoformat(value.strip())
+            if field == "valid_until" and moment.time() != datetime.min.time():
+                if moment.date() < datetime.max.date():
+                    moment += timedelta(days=1)
+            return moment.date().isoformat()
         except ValueError:
             pass
     raise ValueError(f"{field} must be an ISO date (YYYY-MM-DD) or null, got {value!r}")
@@ -167,9 +174,9 @@ def _series_key(content):
 
     A dated series is a run of memories that restate the same subject at
     successive dates ("D:TMG SWEEP 2026-10-14 ...", "D:TMG SWEEP 2026-10-21
-    ..."). The key is the first SERIES_KEY_TOKENS word tokens before the
-    first ISO date, digits included, so "HIBANA D-16" and "HIBANA D-22" stay
-    distinct while two sweeps of the same project collide. Lines with no
+    ..."). The key is every word before the first ISO date, digits included,
+    case and punctuation ignored: a shorter prefix let a memory expire one
+    about another subject that only starts the same. Lines with no
     date, or with the date before any subject word, are not a series.
     """
     first_line = content.strip().split("\n")[0]
@@ -183,7 +190,7 @@ def _series_key(content):
         tokens = re.findall(r"\w+", rest[:m.start()])
         if len(tokens) < 2:
             return None
-        key = " ".join(t.lower() for t in tokens[:SERIES_KEY_TOKENS])
+        key = " ".join(t.lower() for t in tokens)
         return prefix[0], key, m.group(1)
     return None
 
@@ -303,7 +310,7 @@ class Mnemos:
                      mem_type="fact", layer="semantic", verified=False,
                      subcategory=None, valid_from=None, valid_until=None,
                      consolidation_lock=False,
-                     skip_dedup=False, _no_split=False) -> dict:
+                     skip_dedup=False, _no_split=False, _split_family=()) -> dict:
         """Store a new memory with full pipeline: dedup → embed → store → contradiction check."""
         if not project or not content:
             return {"error": "project and content are required"}
@@ -446,7 +453,7 @@ class Mnemos:
             evolved = self._detect_series_evolution(
                 mid, content, project, cached_embedding,
                 subcategory=subcategory, valid_from=valid_from,
-                valid_until=valid_until)
+                valid_until=valid_until, exclude=_split_family)
             if evolved:
                 result["evolved"] = evolved
                 ids = ", ".join(f"#{e['id']}" for e in evolved)
@@ -485,6 +492,7 @@ class Mnemos:
         )
         n = len(chunks)
         ids = []
+        evolved = []
         for i, ch in enumerate(chunks):
             # The size splitter is line-preserving, so a packed
             # multi-statement line lands verbatim in its child; explode it
@@ -497,9 +505,11 @@ class Mnemos:
                 mem_type=mem_type, layer=layer, verified=verified,
                 subcategory=subcategory, valid_from=valid_from,
                 valid_until=valid_until, skip_dedup=True, _no_split=True,
+                _split_family=ids,
             )
             if res.get("id"):
                 ids.append(res["id"])
+            evolved += res.get("evolved", [])
         # Chain siblings with 'related' links so the cluster is walkable without
         # an O(n^2) mesh. Phase 1 replaces this with a hub plus parent/child.
         for a, b in zip(ids, ids[1:]):
@@ -507,7 +517,7 @@ class Mnemos:
         return {
             "status": "stored-split", "ids": ids, "parts": len(ids),
             "project": project, "importance": importance, "type": mem_type,
-            "layer": layer,
+            "layer": layer, **({"evolved": evolved} if evolved else {}),
         }
 
     def remediate_oversized(self, min_size=4000, max_size=None, dry_run=False, limit=None,
@@ -583,6 +593,7 @@ class Mnemos:
                             verified=bool(mem.verified), subcategory=mem.subcategory,
                             valid_from=mem.valid_from, valid_until=mem.valid_until,
                             skip_dedup=True, _no_split=True,
+                            _split_family=[oid, *child_ids],
                         )
                         if res.get("id"):
                             child_ids.append(res["id"])
@@ -633,7 +644,7 @@ class Mnemos:
 
     def _detect_series_evolution(self, new_id, content, project, embedding,
                                  subcategory=None, valid_from=None,
-                                 valid_until=None):
+                                 valid_until=None, exclude=()):
         """Expire the older members of a dated series the new memory extends.
 
         Seven months of retrieval data on the Epsilon store showed newer
@@ -648,7 +659,8 @@ class Mnemos:
         and namespace, same CML type, same series key, the new date strictly
         later, and a vector distance under
         SERIES_EVOLVES_MAX_DISTANCE so a stranger that happens to share a
-        key is left alone. Vector distance alone cannot do this job:
+        key is left alone. `exclude` holds the other parts of the same split
+        text, which state their facts together. Vector distance alone cannot do this job:
         consecutive sweeps measure 0.37 to 0.43 apart on e5-large, the same
         band as unrelated same-topic pairs.
 
@@ -669,7 +681,7 @@ class Mnemos:
             near = {
                 sid: dist for sid, dist in self.store.search_vec(
                     embedding, project=project, limit=20)
-                if sid != new_id and dist < SERIES_EVOLVES_MAX_DISTANCE
+                if sid != new_id and sid not in exclude and dist < SERIES_EVOLVES_MAX_DISTANCE
             }
         except Exception:
             return []
@@ -831,8 +843,10 @@ class Mnemos:
             try:
                 docs = [{"text": c["content"], "id": c["id"]} for c in candidates.values()]
                 ranked = rerank(content, docs)
-                best_id = ranked[0]["id"]
-                score = _sigmoid(ranked[0].get("_rerank_score", 0))
+                # rerank() hands the documents back unscored when it fails.
+                raw = ranked[0].get("_rerank_score")
+                if raw is not None:
+                    best_id, score = ranked[0]["id"], _sigmoid(raw)
             except Exception:
                 score = None  # reranker unavailable; use the vec-distance fallback
         if score is None:
@@ -1999,8 +2013,8 @@ class Mnemos:
                 result[project]["subcategories"][sub] = n
         return result
 
-    def reindex_archived(self, batch_size: int = 128,
-                         rebuild: bool = False) -> dict:
+    def reindex_archived(self, batch_size: int = 128, rebuild: bool = False,
+                         all_namespaces: bool = False) -> dict:
         """Backfill the tier-2 archived vector index (v10.7.0).
 
         Embeds every archived memory that has no vector in embed_vec_arch yet
@@ -2009,16 +2023,22 @@ class Mnemos:
         primary-index vectors. Idempotent: re-running only embeds what is still
         missing.
 
-        rebuild=True drops the archived index first and recreates it at the
-        currently effective width. Backfill alone cannot repair a model or
+        rebuild=True re-embeds every archived memory of this namespace instead,
+        recreating the index first when its width changed (see
+        _rebuild_vectors for what that means for other namespaces). Backfill alone cannot repair a model or
         dimension switch: after one, every archived row still HAS a vector,
         just in the wrong geometry, so there is nothing "missing" to fill.
-        This is the tier-2 counterpart of `mnemos reembed`, which deliberately
-        touches only the active index.
+        `mnemos reembed` does the same for both indexes.
         """
         if rebuild and self.store.supports_maintenance:
-            from .embed import effective_dims
-            self.store.reset_arch_vec_index(effective_dims())
+            from .embed import probe
+            problem = probe()
+            if problem:
+                return {"error": f"nothing was changed: {problem}"}
+            result = self._rebuild_vectors(("archived",), batch_size, all_namespaces)
+            if "error" not in result:
+                result["archived_index_size"] = self.store.archived_embed_count()
+            return result
         if not hasattr(self.store, "archived_missing_embeddings"):
             return {"error": "tier-2 index only supported on SQLite-based stores"}
         missing = self.store.archived_missing_embeddings(namespace=self.namespace)
@@ -2085,16 +2105,16 @@ class Mnemos:
                 "dry_run": dry_run}
 
     def reembed(self, batch_size: int = 64, backup: bool = True,
-                dry_run: bool = False) -> dict:
-        """Rebuild the entire active vector index under the current model.
+                dry_run: bool = False, all_namespaces: bool = False) -> dict:
+        """Re-embed this namespace, active and archived, under the current model.
 
         embed-fill only covers rows with NO vector, so it cannot repair a model
         or dimension change: the existing vectors are present, just produced by
-        a different encoder. That is the case this exists for. The vec0 table is
-        recreated at the configured width and every active memory is re-embedded.
-
-        Search degrades to FTS-only between the drop and the refill, so this
-        takes a backup first unless explicitly told not to.
+        a different encoder. That is the case this exists for. Vectors are
+        replaced in place; when the width changed the vec0 tables are recreated,
+        search is FTS-only until they are refilled, and a store with several
+        namespaces needs all_namespaces=True. Takes a backup first unless told
+        not to.
         """
         if not self.store.supports_maintenance:
             return {"error": "reembed requires a SQLite-based store"}
@@ -2111,7 +2131,14 @@ class Mnemos:
         result = {"model": effective_model(), "target_dims": effective_dims(),
                   "previous_dims": current, "dry_run": dry_run}
         if dry_run:
-            result["would_reembed"] = self.store.count_active(self.namespace)
+            others = [n for n in self.store.namespaces() if n != self.namespace]
+            result["would_reembed"] = sum(
+                self.store.count_active(n)
+                for n in [self.namespace] + (others if all_namespaces else []))
+            if (others and not all_namespaces
+                    and effective_dims() not in (None, current)):
+                result["warning"] = ("the width changes and the store holds other namespaces: "
+                                     "the run is refused without --all-namespaces")
             return result
 
         # Refuse before anything is dropped: with a model fastembed cannot
@@ -2123,51 +2150,82 @@ class Mnemos:
             result["error"] = f"nothing was changed: {problem}"
             return result
 
+        result.update(self._rebuild_vectors(
+            ("active", "archived"), batch_size, all_namespaces, backup=backup))
+        return result
+
+    def _rebuild_vectors(self, tiers, batch_size, all_namespaces, backup=False) -> dict:
+        """Re-embed the given index tiers under the effective model.
+
+        Both vec0 tables are shared by every namespace. At an unchanged width
+        each vector is replaced in place, for this namespace only unless
+        all_namespaces. A width change can only be made by recreating the
+        table, which drops every namespace's vectors, so with several
+        namespaces in the store it is refused unless all of them are refilled.
+        """
+        from .embed import effective_dims
+        dims = effective_dims()
+        width = {"active": self.store.get_vec_dims, "archived": self.store.get_arch_vec_dims}
+        reset = {"active": self.store.reset_vec_index, "archived": self.store.reset_arch_vec_index}
+        recreate = [t for t in tiers if width[t]() != dims]
+        others = [n for n in self.store.namespaces() if n != self.namespace]
+        if recreate and others and not all_namespaces:
+            return {"error": (
+                f"nothing was changed: the {' and '.join(recreate)} index must be recreated at "
+                f"{dims} dimensions, which drops the vectors of every namespace, and this store "
+                f"also holds {len(others)} other namespace(s): {', '.join(others)}. "
+                "Run again with --all-namespaces to rebuild all of them.")}
+
+        result = {}
         if backup:
-            import time
             dest = f"{self.store.db_path}.pre-reembed-{time.strftime('%Y%m%d-%H%M%S')}"
             result["backup"] = self.store.backup(dest)
+        for tier in recreate:
+            reset[tier](dims)
 
-        self.store.reset_vec_index(effective_dims())
-
-        filled = failed = 0
-        while True:
-            rows = self.store.get_unembedded_memories(
-                self.namespace, limit=batch_size)
-            if not rows:
-                break
-            texts = [
-                prep_memory_text(r["project"], r["content"], r["tags"] or "",
-                                 mem_type=r["type"] or "", layer=r["layer"] or "")
-                for r in rows
-            ]
-            vecs = embed(texts, prefix="passage")
-            batch_ok = 0
-            for r, text, vec in zip(rows, texts, vecs or []):
-                if vec:
-                    self.store._store_embedding(
-                        r["id"], vec, text_hash=embed_text_hash(text))
-                    batch_ok += 1
-            filled += batch_ok
-            failed += len(rows) - batch_ok
-            # A batch that stores nothing would be handed back identically on
-            # the next pass, so stop rather than spin.
-            if batch_ok == 0:
-                break
-
-        result.update({"reembedded": filled, "failed": failed})
-
-        # The tier-2 archived index is part of the store, not an optional
-        # sidecar: three consecutive field migrations needed hand surgery
-        # because this command rebuilt only the active tier while every doc
-        # and doctor message called it THE migration step. Rebuild the
-        # archived index at the same width and backfill it in the same run.
-        try:
-            self.store.reset_arch_vec_index(effective_dims())
-            arch = self.reindex_archived()
-            result["archived_reembedded"] = arch.get("embedded", arch)
-        except Exception as e:
-            result["archived_error"] = str(e)
+        namespaces = [self.namespace] + (others if all_namespaces else [])
+        result["namespaces"] = namespaces
+        for tier in tiers:
+            done = failed = 0
+            for namespace in namespaces:
+                # One store object throughout: opening another one adopts its
+                # embedder settings from the half-rebuilt index.
+                put = (self.store._store_embedding if tier == "active"
+                       else self.store._store_archived_embedding)
+                ids = self.store.get_memory_ids(namespace, tier)
+                for i in range(0, len(ids), batch_size):
+                    batch = ids[i:i + batch_size]
+                    rows = self.store.get_embed_inputs(batch, tier)
+                    texts = {mid: prep_memory_text(
+                        r["project"], r["content"], r["tags"] or "",
+                        mem_type=r["type"], layer=r["layer"]) for mid, r in rows.items()}
+                    vecs = dict(zip(texts, embed(list(texts.values()), prefix="passage") or []))
+                    # A memory edited or archived meanwhile got its vector from
+                    # that write; this one belongs to the old text.
+                    now = self.store.get_embed_inputs(batch, tier)
+                    for mid, text in texts.items():
+                        if now.get(mid) != rows[mid]:
+                            continue
+                        if vecs.get(mid):
+                            put(mid, vecs[mid], text_hash=embed_text_hash(text))
+                            done += 1
+                        else:
+                            failed += 1
+            key = "reembedded" if tier == "active" else "archived_reembedded"
+            result[key] = done
+            result["failed"] = result.get("failed", 0) + failed
+        if result["failed"]:
+            result["failed_note"] = (
+                "memories that failed keep their previous vector if they had one, possibly from "
+                "another model; run this again, embed-fill only covers those without a vector")
+        if others and not all_namespaces:
+            from .embed import embed_model_id
+            foreign = sum(r["count"] for r in self.store.get_vector_provenance()
+                          if r["model"] and r["model"] != embed_model_id())
+            if foreign:
+                result["warning"] = (
+                    f"{foreign} vectors in other namespaces were made by another model; "
+                    "run with --all-namespaces after a model change")
         return result
 
     def embed_status(self) -> dict:
@@ -2345,32 +2403,13 @@ class Mnemos:
                         "the reversible codec repair and re-embed them.")
                 else:
                     fixed = failed = 0
-                    arch_repaired = False
-                    for mid, c, status, _lock in damaged:
+                    for mid, c, _status, _lock in damaged:
                         repaired, changed = repair_mojibake(c)
                         if not changed:
                             failed += 1
                             continue
-                        if status == "active":
-                            self.update(mid, content=repaired)
-                        else:
-                            # update() re-embeds into the ACTIVE tier, which
-                            # is the wrong index for an archived memory (the
-                            # #254 case): write content directly and let
-                            # reindex-archived refresh the tier-2 vector via
-                            # its stale-hash pass below.
-                            conn = self.store.raw_connection()
-                            conn.execute(
-                                "UPDATE memories SET content = ? WHERE id = ?",
-                                (repaired, mid))
-                            conn.commit()
-                            arch_repaired = True
+                        self.update(mid, content=repaired)
                         fixed += 1
-                    if arch_repaired:
-                        try:
-                            self.reindex_archived()
-                        except Exception:
-                            pass
                     report["migrations_applied"].append(
                         f"repaired mojibake in {fixed} memories"
                         + (f" ({failed} did not round-trip cleanly and were "
