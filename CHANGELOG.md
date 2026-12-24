@@ -51,6 +51,8 @@ that expired or hid the wrong memory.
 ### Schema
 - New column `memories.base_importance INTEGER DEFAULT NULL`, added when the store is first opened.
 
+- **NUL bytes cannot shorten a text for the snippet gate.** The choice between the bounded and the SQLite snippet path measures bytes (`length(CAST(content AS BLOB))`), since SQLite's `length()` on text stops at the first NUL. `memory_update` and `bulk_rewrite` strip NUL from content and tags as `store` already did. Found by the automated review of the release commits.
+
 ## [10.46.1] - 2026-12-24 (temporal decay follows the age of a memory)
 
 ### Fixed

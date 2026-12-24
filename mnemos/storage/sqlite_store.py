@@ -1812,7 +1812,7 @@ class SQLiteStore(MnemosStore):
             extract, args = "highlight(memories_fts, 0, ?, ?)", [opening, closing]
         else:
             # snippet() is quadratic in the number of matches, highlight() is not.
-            extract = (f"CASE WHEN length(m.content) > {_SNIPPET_MAX_TEXT} "
+            extract = (f"CASE WHEN length(CAST(m.content AS BLOB)) > {_SNIPPET_MAX_TEXT} "
                        "THEN highlight(memories_fts, 0, ?, ?) "
                        f"ELSE snippet(memories_fts, 0, ?, ?, ' … ', {tokens}) END")
             args = [opening, closing] * 2

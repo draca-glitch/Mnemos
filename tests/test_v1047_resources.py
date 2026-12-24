@@ -202,3 +202,32 @@ def test_hard_delete_of_a_foreign_memory_changes_nothing(m):
     Mnemos(store=other, namespace="u", enable_rerank=False).update(mid, content="F:beta")
     assert not m.store.delete_memory(mid, hard=True)
     assert one(other, "SELECT COUNT(*) FROM memory_history WHERE memory_id = ?", mid) > 0
+
+
+class TestNulBytes:
+    def test_update_strips_nul_from_content_and_tags(self, m):
+        mid = put(m.store, "F:alpha needle")
+        m.update(mid, content="\x00F:beta needle", tags="a\x00b")
+        row = m.store._get_conn().execute(
+            "SELECT content, tags FROM memories WHERE id=?", (mid,)).fetchone()
+        assert "\x00" not in row[0] and "\x00" not in (row[1] or "")
+        assert row[0].startswith("F:beta")
+
+    @pytest.mark.parametrize("use_regex", [False, True])
+    def test_bulk_rewrite_result_carries_no_nul(self, m, use_regex):
+        mid = put(m.store, "F:alpha needle")
+        dry = m.bulk_rewrite("needle", "pin\x00", use_regex=use_regex)
+        m.bulk_rewrite("needle", "pin\x00", use_regex=use_regex, dry_run=False,
+                       confirm_token=dry["confirm_token"])
+        assert one(m.store, "SELECT content FROM memories WHERE id=?", mid) == "F:alpha pin"
+
+    def test_long_text_behind_a_nul_takes_the_bounded_path(self, m):
+        mid = put(m.store, "seed needle")
+        conn = m.store._get_conn()
+        conn.execute("UPDATE memories SET content=? WHERE id=?",
+                     ("\x00needle " + "needle " * 30_000, mid))
+        conn.commit()
+        import time
+        started = time.perf_counter()
+        got = m.store.get_snippets([mid], "needle", chars=200)[mid]
+        assert time.perf_counter() - started < 1 and len(got) < 600

@@ -1553,6 +1553,9 @@ class Mnemos:
                 fields["importance"] = max(1, min(10, int(fields["importance"])))
             except (TypeError, ValueError):
                 return "importance must be an integer 1-10"
+        for key in ("content", "tags"):
+            if isinstance(fields.get(key), str) and "\x00" in fields[key]:
+                fields[key] = fields[key].replace("\x00", "")
         try:
             for key in ("valid_from", "valid_until"):
                 if key in fields:
@@ -1835,6 +1838,8 @@ class Mnemos:
                 return too_large(matched)
             new_by_id = {mid: old_by_id[mid].replace(pattern, replacement) for mid in counts}
 
+        new_by_id = {mid: new.replace("\x00", "") for mid, new in new_by_id.items()}
+        new_by_id = {mid: new for mid, new in new_by_id.items() if new != old_by_id[mid]}
         ids = sorted(new_by_id)
         blanked = [mid for mid in ids if not new_by_id[mid].strip()]
         if blanked and not allow_blank:
