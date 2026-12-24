@@ -44,7 +44,8 @@ from .constants import (
     NLI_CONTRA_THRESHOLD, NLI_DEDUP_THRESHOLD, NLI_DEDUP_MAX_CANDIDATES,
     VALID_TYPES, VALID_LAYERS, VALID_STATUSES, CML_MODE, self_namespace,
     SELF_VIEWS_MAX, BULK_REWRITE_MAX_AFFECTED, BULK_REWRITE_TOKEN_TTL,
-    BULK_REWRITE_TIMEOUT, SEARCH_LIMIT_MAX, _env_int, SNIPPET_CHARS_MIN, SNIPPET_CHARS_MAX,
+    BULK_REWRITE_TIMEOUT, BULK_REWRITE_MAX_REPLACEMENT, BULK_REWRITE_MAX_OUTPUT,
+    SEARCH_LIMIT_MAX, SEARCH_QUERY_MAX_CHARS, _env_int, SNIPPET_CHARS_MIN, SNIPPET_CHARS_MAX,
 )
 
 
@@ -56,29 +57,56 @@ import json, re, sys
 req = json.load(sys.stdin)
 try:
     rx = re.compile(req["pattern"])
+    repl, max_rows, room = req["replacement"], req["max_rows"], req["max_output"]
+    refs = repl.count("\\")
     matched, changes = [], []
+    over = None
     for mid, content in req["rows"]:
         content = content or ""
-        if rx.search(content):
-            matched.append(mid)
-            new = rx.sub(req["replacement"], content)
-            if new != content:
-                changes.append([mid, new])
-    json.dump({"matched": matched, "changes": changes}, sys.stdout)
+        if not rx.search(content):
+            continue
+        matched.append(mid)
+        if over:
+            continue
+        # What rx.sub() does, piece by piece, so the size is known before it
+        # is allocated.
+        parts, at, size = [], 0, len(content)
+        for m in rx.finditer(content):
+            longest = max(len(g or "") for g in (m.group(), *m.groups()))
+            if size + len(repl) + refs * longest > room:
+                over = "output"
+                break
+            piece = m.expand(repl)
+            size += len(piece)
+            parts += (content[at:m.start()], piece)
+            at = m.end()
+        if over:
+            continue
+        new = "".join(parts) + content[at:]
+        if new != content:
+            room -= len(new)
+            changes.append([mid, new])
+            if len(changes) > max_rows:
+                over = "rows"
+    json.dump({"matched": matched, "changes": [] if over else changes, "over": over}, sys.stdout)
 except Exception as e:
     json.dump({"error": "invalid regex: %s" % e}, sys.stdout)
 """
 
 
-def _regex_rewrite(pattern, replacement, rows, timeout):
+def _regex_rewrite(pattern, replacement, rows, timeout,
+                   max_rows=BULK_REWRITE_MAX_AFFECTED, max_output=BULK_REWRITE_MAX_OUTPUT):
     """Run a caller-supplied regex over rows in a child process.
 
     Python's re has no timeout and a signal-based bound only works on the
     main thread, while the shared HTTP server dispatches on worker threads.
     A child process can be killed from any thread. Returns
-    {"matched": [ids], "changes": [[id, new_content]]} or {"error": ...};
+    {"matched": [ids], "changes": [[id, new_content]], "over": None} or
+    {"error": ...}; `over` is "rows" or "output" when a limit was hit, and
+    then no text is returned;
     raises TimeoutError when the scan exceeds `timeout` seconds."""
     payload = json.dumps({"pattern": pattern, "replacement": replacement,
+                          "max_rows": max_rows, "max_output": max_output,
                           "rows": [[r["id"], r["content"]] for r in rows]})
     try:
         proc = subprocess.run(
@@ -1144,6 +1172,9 @@ class Mnemos:
         except (TypeError, ValueError):
             return {"error": "limit and snippet_chars must be integers"}
 
+        full_query = query
+        query = query[:SEARCH_QUERY_MAX_CHARS]
+
         if not search_mode:
             count = self.store.count_active()
             search_mode = "hybrid" if count >= HYBRID_MIN_MEMORIES else "fts"
@@ -1404,7 +1435,7 @@ class Mnemos:
         if self.enable_retrieval_log and results:
             try:
                 self.store.log_retrieval(
-                    query=query,
+                    query=full_query,
                     memory_ids=[r["id"] for r in results if "id" in r],
                 )
             except Exception:
@@ -1415,6 +1446,9 @@ class Mnemos:
             "search_mode": search_mode,
             "results": results,
         }
+        if len(full_query) > len(query):
+            response["query_truncated"] = (
+                f"only the first {len(query)} of {len(full_query)} characters were searched")
         if widened:
             response["widened"] = True
         if expand_merged:
@@ -1699,6 +1733,8 @@ class Mnemos:
             MNEMOS_BULK_REWRITE_TOKEN_TTL seconds (default 600) and is bound
             to the namespace, the arguments and the exact rows previewed
           - max_affected is clamped to 1..500; above it nothing is written
+          - the replacement (10,000 characters) and the rewritten texts
+            together (8,000,000) are capped, before the texts are built
           - a result that blanks a whole memory is refused unless allow_blank
           - the previous content of every row goes to memory_history and the
             whole rewrite is one transaction; undo(op_id) reverses it
@@ -1718,6 +1754,9 @@ class Mnemos:
             return fail("pattern is required")
         if not isinstance(replacement, str):
             return fail("replacement must be a string")
+        if len(replacement) > BULK_REWRITE_MAX_REPLACEMENT:
+            return fail(f"replacement is {len(replacement)} characters, the maximum is "
+                        f"{BULK_REWRITE_MAX_REPLACEMENT}")
         if not self.store.supports_maintenance:
             return fail("bulk_rewrite only supported on SQLite-based stores")
         try:
@@ -1732,22 +1771,46 @@ class Mnemos:
             content_pattern=None if use_regex else f"%{like_escape(pattern)}%",
         )
         old_by_id = {r["id"]: r["content"] or "" for r in rows}
+
+        def too_many(count, matched):
+            return {**fail(f"Would modify {count} memories, exceeds "
+                           f"max_affected={max_affected} (hard maximum "
+                           f"{BULK_REWRITE_MAX_AFFECTED}). Tighten filters or "
+                           "raise max_affected explicitly."), "matched": matched}
+
+        def too_large(matched):
+            return {**fail("the rewritten texts would exceed "
+                           f"{BULK_REWRITE_MAX_OUTPUT} characters in total; shorten the "
+                           "replacement or tighten the filters"), "matched": matched}
+
         if use_regex:
             try:
                 scan = _regex_rewrite(pattern, replacement, rows, _env_int(
-                    "MNEMOS_BULK_REWRITE_TIMEOUT", BULK_REWRITE_TIMEOUT, 1, 600))
+                    "MNEMOS_BULK_REWRITE_TIMEOUT", BULK_REWRITE_TIMEOUT, 1, 600),
+                    max_rows=max_affected, max_output=BULK_REWRITE_MAX_OUTPUT)
             except TimeoutError:
                 return fail("regex scan timed out (catastrophic backtracking?); "
                             "simplify the pattern")
             if "error" in scan:
                 return fail(scan["error"])
             matched = len(scan["matched"])
+            if scan["over"] == "rows":
+                return too_many(f"up to {matched}", matched)
+            if scan["over"]:
+                return too_large(matched)
             new_by_id = {mid: new for mid, new in scan["changes"]}
         else:
-            hits = [mid for mid, c in old_by_id.items() if pattern in c]
-            matched = len(hits)
-            new_by_id = {mid: old_by_id[mid].replace(pattern, replacement) for mid in hits}
-            new_by_id = {mid: c for mid, c in new_by_id.items() if c != old_by_id[mid]}
+            counts = {mid: n for mid, c in old_by_id.items() if (n := c.count(pattern))}
+            matched = len(counts)
+            if pattern == replacement:
+                counts = {}
+            if len(counts) > max_affected:
+                return too_many(len(counts), matched)
+            growth = len(replacement) - len(pattern)
+            if sum(len(old_by_id[mid]) + n * growth
+                   for mid, n in counts.items()) > BULK_REWRITE_MAX_OUTPUT:
+                return too_large(matched)
+            new_by_id = {mid: old_by_id[mid].replace(pattern, replacement) for mid in counts}
 
         ids = sorted(new_by_id)
         blanked = [mid for mid in ids if not new_by_id[mid].strip()]
@@ -1755,11 +1818,6 @@ class Mnemos:
             return {**fail(f"the rewrite would leave {len(blanked)} memories empty "
                            f"(ids {blanked[:20]}); pass allow_blank=true if that is "
                            "really intended"), "matched": matched}
-        if len(ids) > max_affected:
-            return {**fail(f"Would modify {len(ids)} memories, exceeds "
-                           f"max_affected={max_affected} (hard maximum "
-                           f"{BULK_REWRITE_MAX_AFFECTED}). Tighten filters or "
-                           "raise max_affected explicitly."), "matched": matched}
 
         changes = [{
             "id": mid,

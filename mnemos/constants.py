@@ -486,11 +486,17 @@ SESSIONS_MAX = _env_int("MNEMOS_SESSIONS_MAX", 1024, 16, 1000000)
 
 # --- Bulk rewrite safety ---
 BULK_REWRITE_MAX_AFFECTED = 500
+BULK_REWRITE_MAX_REPLACEMENT = 10_000   # characters
+BULK_REWRITE_MAX_OUTPUT = 8_000_000     # characters over all rewritten memories
 BULK_REWRITE_TOKEN_TTL = _env_int("MNEMOS_BULK_REWRITE_TOKEN_TTL", 600, 10, 86400)
 BULK_REWRITE_TIMEOUT = 10  # seconds; MNEMOS_BULK_REWRITE_TIMEOUT, read per call
 
 # --- Search input bounds ---
 SEARCH_LIMIT_MAX = 50
+# A longer query is cut before it reaches FTS, the embedder and the reranker:
+# FTS cost grows with every term and holds the shared server's lock.
+SEARCH_QUERY_MAX_CHARS = _env_int("MNEMOS_SEARCH_QUERY_MAX_CHARS", 4000, 200, 100000)
+RETRIEVAL_LOG_QUERY_CHARS = 500
 SNIPPET_CHARS_MIN = 50
 SNIPPET_CHARS_MAX = 2000
 

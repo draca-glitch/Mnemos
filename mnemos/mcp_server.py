@@ -131,7 +131,7 @@ TOOL_DEFINITIONS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "description": "What to look for. Only the first 4000 characters are searched (MNEMOS_SEARCH_QUERY_MAX_CHARS); a longer query is cut and the response says so in query_truncated."},
                 "project": {"type": "string"},
                 "subcategory": {"type": "string"},
                 "type": {"type": "string", "enum": list(sorted(VALID_TYPES))},

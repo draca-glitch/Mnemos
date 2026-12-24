@@ -185,39 +185,51 @@ def cleanup_orphan_vectors(conn, execute: bool = True):
     return moved + removed
 
 
-def decay_access_counts(conn, execute: bool = True):
+def decay_access_counts(conn, execute: bool = True, namespace=None):
     """Decay access_count by 1 for memories not accessed in 7+ days.
+
+    Importance that reads raised goes back down with the count, never below
+    what it was before the first raise (base_importance). An importance the
+    caller set has no base and is left alone. Each demotion writes a
+    memory_history row. `namespace` limits the run to one namespace.
 
     Returns (decayed, demoted) counts. Only mutates when execute=True; a
     dry run computes the same counts without writing, so a preview never
     silently demotes importance or decays counts on the live store.
     """
-    rows = conn.execute("""
-        SELECT id, access_count, importance FROM memories
+    from ..storage.sqlite_store import new_op_id, record_history_conn
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+    base_col = "base_importance" if "base_importance" in cols else "NULL"
+    ns_col = "namespace" if "namespace" in cols else "NULL"
+    where, args = ("AND namespace = ?", (namespace,)) if namespace else ("", ())
+    rows = conn.execute(f"""
+        SELECT id, access_count, importance, {base_col}, {ns_col} FROM memories
         WHERE status = 'active' AND access_count > 0
           AND (last_accessed IS NULL
                OR julianday('now','localtime') - julianday(last_accessed) >= 7)
-    """).fetchall()
+          {where}
+    """, args).fetchall()
 
     decayed = demoted = 0
-    for mid, count, imp in rows:
+    op_id = new_op_id()
+    for mid, count, imp, base, ns in rows:
         new_count = count - 1
-        target = 5
-        for thresh, level in IMPORTANCE_THRESHOLDS:
-            if new_count >= thresh:
-                target = level
-                break
-        will_demote = imp in (6, 7, 8) and imp > target
+        target = imp
+        if base is not None:
+            earned = next((level for thresh, level in IMPORTANCE_THRESHOLDS
+                           if new_count >= thresh), base)
+            target = min(imp, max(base, earned))
         if execute:
-            if will_demote:
+            conn.execute("UPDATE memories SET access_count = ? WHERE id = ?", (new_count, mid))
+            if target < imp:
+                new_base = base if target > base else None
                 conn.execute(
-                    "UPDATE memories SET access_count = ?, importance = ? WHERE id = ?",
-                    (new_count, target, mid),
-                )
-            else:
-                conn.execute("UPDATE memories SET access_count = ? WHERE id = ?", (new_count, mid))
-        if will_demote:
-            demoted += 1
+                    "UPDATE memories SET importance = ?, base_importance = ? WHERE id = ?",
+                    (target, new_base, mid))
+                record_history_conn(conn, op_id, "access-decay", ns, mid,
+                                    {"importance": (imp, target),
+                                     "base_importance": (base, new_base)})
+        demoted += target < imp
         decayed += 1
     if decayed and execute:
         conn.commit()
@@ -466,7 +478,7 @@ def run_nyx_cycle(
         if orphaned:
             log(f"  {verb}cleaned {orphaned} orphaned vectors")
 
-        decayed, demoted = decay_access_counts(conn, execute=execute)
+        decayed, demoted = decay_access_counts(conn, execute=execute, namespace=namespace)
         if decayed:
             log(f"  {verb}decayed {decayed} access counts ({demoted} demoted)")
 

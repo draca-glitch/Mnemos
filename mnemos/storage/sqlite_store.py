@@ -17,6 +17,7 @@ Recommended for personal/small-team deployments up to ~10K memories on SSD,
 """
 
 import bisect
+import hashlib
 import json
 import os
 import secrets
@@ -32,6 +33,7 @@ from .base import MnemosStore, Memory, SearchResult
 from ..constants import (
     DEFAULT_DB_PATH, DEFAULT_NAMESPACE, FASTEMBED_DIMS, FASTEMBED_MODEL,
     BM25_WEIGHTS, RANKING_ORDER_SQL, BM25_CALL, AUDIT_LINK_RELATIONS,
+    RETRIEVAL_LOG_QUERY_CHARS,
 )
 
 
@@ -208,6 +210,29 @@ def _cut_highlighted(text, chars):
             at = b
     out.append(body[at:end])
     return ("… " if start else "") + "".join(out) + (" …" if end < len(body) else "")
+
+
+_LOG_KEY_SQL = ("CASE WHEN query GLOB '*[[]sha256:????????????????]' "
+                "THEN substr(query, -25) ELSE query END")
+
+
+def _log_query(query):
+    """(text, key) of a query in retrieval_log. Short queries are both, as
+    they are. A long one is cut and ends in the key, a digest of all of it."""
+    if len(query) <= RETRIEVAL_LOG_QUERY_CHARS:
+        return query, query
+    digest = hashlib.sha256(query.encode("utf-8", "replace")).hexdigest()[:16]
+    key = f"[sha256:{digest}]"
+    return f"{query[:RETRIEVAL_LOG_QUERY_CHARS]} … {key}", key
+
+
+def _log_match(query):
+    """SQL condition and arguments for the retrieval_log rows of a query. Rows
+    written before 10.47.0 hold a long query whole."""
+    _text, key = _log_query(query)
+    if key == query:
+        return "query = ?", (query,)
+    return f"(query = ? OR substr(query, -{len(key)}) = ?)", (query, key)
 
 
 def like_escape(text):
@@ -1002,7 +1027,7 @@ class SQLiteStore(MnemosStore):
     @staticmethod
     def _set_clause(fields):
         clause = ", ".join(f"{k} = ?" for k in fields)
-        if "importance" in fields:
+        if "importance" in fields and "base_importance" not in fields:
             clause += ", base_importance = NULL"
         return clause
 
@@ -1074,7 +1099,7 @@ class SQLiteStore(MnemosStore):
             for change in changes:
                 mid = change["id"]
                 fields = {k: v for k, v in change["fields"].items()
-                          if k in self._UPDATABLE_COLUMNS}
+                          if k in self._UPDATABLE_COLUMNS or k == "base_importance"}
                 current = conn.execute(
                     "SELECT * FROM memories WHERE id = ? AND namespace = ?",
                     (mid, self.namespace),
@@ -1129,6 +1154,8 @@ class SQLiteStore(MnemosStore):
         return [dict(r) for r in rows]
 
     def delete_memory(self, mid: int, hard: bool = False) -> bool:
+        """Archive a memory, or with hard=True remove its row, vectors, links,
+        memory_history and retrieval_log. A hard delete cannot be undone."""
         conn = self._get_conn()
         if hard:
             if not conn.in_transaction:
@@ -1171,6 +1198,9 @@ class SQLiteStore(MnemosStore):
                 "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
                 (mid, mid),
             )
+            # Both keep text of the memory, or of searches that found it.
+            conn.execute("DELETE FROM memory_history WHERE memory_id = ?", (mid,))
+            conn.execute("DELETE FROM retrieval_log WHERE memory_id = ?", (mid,))
             cur = conn.execute(
                 "DELETE FROM memories WHERE id = ? AND namespace = ?",
                 (mid, self.namespace),
@@ -1610,15 +1640,20 @@ class SQLiteStore(MnemosStore):
         are swallowed: logging is a best-effort side-channel, never a
         hard dependency of search correctness. The caller's search result
         is unaffected by logging outcomes.
+
+        A query over RETRIEVAL_LOG_QUERY_CHARS is stored truncated, and only
+        on the first row of its search; the other rows carry its key.
         """
         if not query or not memory_ids:
             return
+        text, key = _log_query(query)
         try:
             conn = self._get_conn()
             conn.executemany(
                 "INSERT INTO retrieval_log (memory_id, query, session_id, namespace) "
                 "VALUES (?, ?, ?, ?)",
-                [(mid, query, session_id, self.namespace) for mid in memory_ids],
+                [(mid, key if i else text, session_id, self.namespace)
+                 for i, mid in enumerate(memory_ids)],
             )
             conn.commit()
         except Exception:
@@ -1880,11 +1915,12 @@ class SQLiteStore(MnemosStore):
         conn = self._get_conn()
         n = 0
         for query, memory_id in pairs:
+            match, args = _log_match(query)
             cur = conn.execute(
                 "UPDATE retrieval_log SET useful = 1 "
-                "WHERE query = ? AND memory_id = ? "
+                f"WHERE {match} AND memory_id = ? "
                 "AND (useful IS NULL OR useful = 0) AND retrieved_at >= ?",
-                (query, int(memory_id), since),
+                (*args, int(memory_id), since),
             )
             n += cur.rowcount
         conn.commit()
@@ -1897,10 +1933,11 @@ class SQLiteStore(MnemosStore):
         conn = self._get_conn()
         n = 0
         for query in set(queries):
+            match, args = _log_match(query)
             cur = conn.execute(
                 "UPDATE retrieval_log SET useful = 0 "
-                "WHERE query = ? AND namespace = ? AND useful IS NULL AND retrieved_at >= ?",
-                (query, self.namespace, since),
+                f"WHERE {match} AND namespace = ? AND useful IS NULL AND retrieved_at >= ?",
+                (*args, self.namespace, since),
             )
             n += cur.rowcount
         conn.commit()
@@ -1914,8 +1951,8 @@ class SQLiteStore(MnemosStore):
         conn = self._get_conn()
         rows = conn.execute(
             "WITH ev AS ("
-            "  SELECT query, retrieved_at, useful, "
-            "         ROW_NUMBER() OVER (PARTITION BY query, retrieved_at ORDER BY id) AS rnk "
+            f"  SELECT {_LOG_KEY_SQL} AS query, retrieved_at, useful, "
+            f"         ROW_NUMBER() OVER (PARTITION BY {_LOG_KEY_SQL}, retrieved_at ORDER BY id) AS rnk "
             "  FROM retrieval_log WHERE retrieved_at >= ? AND namespace = ?"
             ") "
             "SELECT COUNT(*) AS n, "
