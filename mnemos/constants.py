@@ -487,6 +487,8 @@ SESSIONS_MAX = _env_int("MNEMOS_SESSIONS_MAX", 1024, 16, 1000000)
 # --- Bulk rewrite safety ---
 BULK_REWRITE_MAX_AFFECTED = 500
 BULK_REWRITE_MAX_REPLACEMENT = 10_000   # characters
+BULK_REWRITE_MAX_PATTERN = 10_000       # characters
+BULK_REWRITE_MAX_REGEX = 2_000          # characters
 BULK_REWRITE_MAX_OUTPUT = 8_000_000     # characters over all rewritten memories
 BULK_REWRITE_TOKEN_TTL = _env_int("MNEMOS_BULK_REWRITE_TOKEN_TTL", 600, 10, 86400)
 BULK_REWRITE_TIMEOUT = 10  # seconds; MNEMOS_BULK_REWRITE_TIMEOUT, read per call

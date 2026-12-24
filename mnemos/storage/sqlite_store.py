@@ -175,18 +175,43 @@ def move_embedding_to_active_conn(conn, mid, source_key="memory"):
 _SNIPPET_MAX_TOKENS = 64  # FTS5's own limit for snippet()
 
 
-def _cut_highlighted(text, chars):
-    """The window of about `chars` characters that holds the most ⟪marked⟫
-    matches, cut at whitespace, markers not counted."""
-    plain, marks, pos = [], [], 0
-    for i, part in enumerate(re.split(r"⟪(.*?)⟫", text, flags=re.DOTALL)):
-        if i % 2:
-            marks.append((pos, pos + len(part)))
-        plain.append(part)
-        pos += len(part)
-    body = "".join(plain)
+_SNIPPET_MAX_TEXT = 20_000
+_HIGHLIGHT_MAX_CHARS = 100_000
+
+
+def _parse_highlight(text, opening, closing):
+    """(plain text, [(start, end) of each match]) in one pass. The markers are
+    random per call, so markers in stored text are plain text here."""
+    plain, marks, at, pos = [], [], 0, 0
+    while (a := text.find(opening, at)) >= 0:
+        b = text.find(closing, a)
+        if b < 0:
+            break
+        before, match = text[at:a], text[a + len(opening):b]
+        plain += (before, match)
+        pos += len(before)
+        marks.append((pos, pos + len(match)))
+        pos += len(match)
+        at = b + len(closing)
+    plain.append(text[at:].replace(opening, ""))
+    return "".join(plain), marks
+
+
+def _render_highlight(body, marks, start, end):
+    out, at = [], start
+    for a, b in marks:
+        if a >= start and b <= end:
+            out += [body[at:a], "⟪", body[a:b], "⟫"]
+            at = b
+    out.append(body[at:end])
+    return "".join(out)
+
+
+def _cut_highlighted(body, marks, chars):
+    """The window of about `chars` characters that holds the most matches, cut
+    at whitespace, with the matches ⟪marked⟫. Markers are not counted."""
     if len(body) <= chars:
-        return text
+        return _render_highlight(body, marks, 0, len(body))
     lead = chars // 8
     starts, ends = [a for a, _ in marks], [b for _, b in marks]
     start, best = 0, -1
@@ -203,13 +228,8 @@ def _cut_highlighted(text, chars):
     if end < len(body):
         space = max(body.rfind(" ", start, end), body.rfind("\n", start, end))
         end = space if space > (anchor[1] if anchor else start) else end
-    out, at = [], start
-    for a, b in marks:
-        if a >= start and b <= end:
-            out += [body[at:a], "⟪", body[a:b], "⟫"]
-            at = b
-    out.append(body[at:end])
-    return ("… " if start else "") + "".join(out) + (" …" if end < len(body) else "")
+    return (("… " if start else "") + _render_highlight(body, marks, start, end)
+            + (" …" if end < len(body) else ""))
 
 
 _LOG_KEY_SQL = ("CASE WHEN query GLOB '*[[]sha256:????????????????]' "
@@ -1787,27 +1807,52 @@ class SQLiteStore(MnemosStore):
         # snippet() token count is approximate. ~6 chars/token average.
         tokens = max(8, min(_SNIPPET_MAX_TOKENS, chars // 6))
         wide = chars > _SNIPPET_MAX_TOKENS * 6
-        extract = ("highlight(memories_fts, 0, '⟪', '⟫')" if wide else
-                   f"snippet(memories_fts, 0, '⟪', '⟫', ' … ', {tokens})")
+        opening, closing = (f"\x02{secrets.token_hex(8)}\x03" for _ in range(2))
+        if wide:
+            extract, args = "highlight(memories_fts, 0, ?, ?)", [opening, closing]
+        else:
+            # snippet() is quadratic in the number of matches, highlight() is not.
+            extract = (f"CASE WHEN length(m.content) > {_SNIPPET_MAX_TEXT} "
+                       "THEN highlight(memories_fts, 0, ?, ?) "
+                       f"ELSE snippet(memories_fts, 0, ?, ?, ' … ', {tokens}) END")
+            args = [opening, closing] * 2
         ph = ",".join("?" for _ in ids)
-        params = [fts_query] + list(ids) + [self.namespace]
+        # A very long text is read from just before its first match.
+        cap = _HIGHLIGHT_MAX_CHARS
         try:
             rows = conn.execute(
-                f"""SELECT fts.rowid AS id,
-                           {extract} AS snip
-                    FROM memories_fts fts
-                    JOIN memories m ON m.id = fts.rowid
-                    WHERE memories_fts MATCH ? AND fts.rowid IN ({ph})
-                      AND m.namespace = ?""",
-                params,
+                f"""WITH hits AS MATERIALIZED (
+                        SELECT fts.rowid AS id, {extract} AS h
+                        FROM memories_fts fts
+                        JOIN memories m ON m.id = fts.rowid
+                        WHERE memories_fts MATCH ? AND fts.rowid IN ({ph})
+                          AND m.namespace = ?),
+                    spans AS (SELECT id, h, length(h) AS total, CASE WHEN length(h) <= ? THEN 1
+                              ELSE max(1, instr(h, ?) - ?) END AS start FROM hits)
+                    SELECT id, total, start, substr(h, start, ?) AS snip FROM spans""",
+                [*args, fts_query, *ids, self.namespace, cap, opening, chars, cap],
             ).fetchall()
         except sqlite3.OperationalError:
             return {}
-        def cut(text):
+        out = {}
+        for r in rows:
+            if not r["snip"]:
+                continue
+            text, more = r["snip"], r["start"] + cap <= r["total"]
+            if more:
+                text = text[:-len(opening)]  # may end inside a marker
+            body, marks = _parse_highlight(text, opening, closing)
             # 64 tokens can be any length when there is no whitespace.
-            return _cut_highlighted(text, chars) if wide or len(text) > 2 * chars + 100 else text
-
-        return {r["id"]: cut(r["snip"]) for r in rows if r["snip"]}
+            if wide or len(body) > 2 * chars:
+                snip = _cut_highlighted(body, marks, chars)
+            else:
+                snip = _render_highlight(body, marks, 0, len(body))
+            if r["start"] > 1 and not snip.startswith("… "):
+                snip = "… " + snip
+            if more and not snip.endswith(" …"):
+                snip += " …"
+            out[r["id"]] = snip
+        return out
 
     # --- Oversized memory remediation (v10.8.0) ---
 

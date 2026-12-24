@@ -93,7 +93,7 @@ memory_list_tags(project?, limit?, min_count?)
 the preview and a `confirm_token`; the write repeats the same arguments with
 `dry_run=false` and that token, which is single-use, expires after ten minutes
 and is refused when the arguments or the matched memories changed in between.
-At most 500 memories, a replacement of 10,000 characters and 8,000,000
+At most 500 memories, a pattern (regex: 2,000) and replacement of 10,000 characters and 8,000,000
 characters of rewritten text per call; a result that would empty a memory needs
 `allow_blank=true`. `memory_update` and `memory_bulk_rewrite` keep the previous
 values in a history table and return an `op_id`; `mnemos undo <op_id>` puts

@@ -2,6 +2,7 @@
 audit."""
 
 import re
+import sys
 
 import pytest
 
@@ -99,8 +100,30 @@ class TestBulkRewriteLimits:  # M-018
         out = m.bulk_rewrite("needle", "y" * (BULK_REWRITE_MAX_REPLACEMENT + 1))
         assert "maximum" in out["error"]
 
+    @pytest.mark.parametrize("use_regex,limit", [(True, 2000), (False, 10000)])
+    def test_pattern_length(self, m, use_regex, limit):
+        put(m.store, "needle")
+        out = m.bulk_rewrite("n" * (limit + 1), "y", use_regex=use_regex)
+        assert f"maximum is {limit}" in out["error"]
+        assert "error" not in m.bulk_rewrite("n" * limit, "y", use_regex=use_regex)
+
+    def test_groups_are_measured_without_copying_them(self, monkeypatch):
+        """300 nested groups over a 4 MB match are 1.2 GB when copied; the
+        child has about 600 MB, so a copy would end in a memory error."""
+        pytest.importorskip("resource")
+        rows = [{"id": 1, "content": "a" * 4_000_000 + "b"}]
+        scan = core_mod._regex_rewrite("(" * 300 + "a+" + ")" * 300, r"\1\1\1", rows, 60)
+        assert scan.get("over") == "output", scan
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS")
+    def test_child_memory_is_limited(self, monkeypatch):
+        monkeypatch.setattr(core_mod, "_REGEX_CHILD_MEMORY", 64 * 1024 * 1024)
+        rows = [{"id": 1, "content": "ab" * 500_000}]
+        scan = core_mod._regex_rewrite("(a)(b)", r"\1" + "x" * 4000, rows, 60, max_output=10**10)
+        assert "too much memory" in scan["error"]
+
     @pytest.mark.parametrize("pattern,repl", [
-        (r"(\w)(x)?", r"<\1\2>"), (r"x*", "-"), (r"\b", "|"), (r"(?P<n>b+)", r"\g<n>\n"),
+        (r"(\w)(x)?", r"<\1\2>"), (r"(q)|b", r"[\1]"), (r"x*", "-"), (r"\b", "|"), (r"(?P<n>b+)", r"\g<n>\n"),
         ("z", "q"), ("a", "a")])
     def test_same_result_as_re_sub(self, pattern, repl):
         text = "axb bbb\nxx ab"

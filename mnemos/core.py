@@ -45,6 +45,7 @@ from .constants import (
     VALID_TYPES, VALID_LAYERS, VALID_STATUSES, CML_MODE, self_namespace,
     SELF_VIEWS_MAX, BULK_REWRITE_MAX_AFFECTED, BULK_REWRITE_TOKEN_TTL,
     BULK_REWRITE_TIMEOUT, BULK_REWRITE_MAX_REPLACEMENT, BULK_REWRITE_MAX_OUTPUT,
+    BULK_REWRITE_MAX_PATTERN, BULK_REWRITE_MAX_REGEX,
     SEARCH_LIMIT_MAX, SEARCH_QUERY_MAX_CHARS, _env_int, SNIPPET_CHARS_MIN, SNIPPET_CHARS_MAX,
 )
 
@@ -54,6 +55,15 @@ CML_TYPE_PREFIXES = ("D:", "C:", "F:", "L:", "P:", "W:", "R:")
 
 _REGEX_CHILD = r"""
 import json, re, sys
+try:
+    import resource
+    limit = int(sys.argv[1])
+    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+except (ImportError, AttributeError, ValueError, OSError):
+    pass  # no such limit on this platform
 req = json.load(sys.stdin)
 try:
     rx = re.compile(req["pattern"])
@@ -72,7 +82,7 @@ try:
         # is allocated.
         parts, at, size = [], 0, len(content)
         for m in rx.finditer(content):
-            longest = max(len(g or "") for g in (m.group(), *m.groups()))
+            longest = max(m.end(i) - m.start(i) for i in range(rx.groups + 1))
             if size + len(repl) + refs * longest > room:
                 over = "output"
                 break
@@ -89,9 +99,17 @@ try:
             if len(changes) > max_rows:
                 over = "rows"
     json.dump({"matched": matched, "changes": [] if over else changes, "over": over}, sys.stdout)
+except MemoryError:
+    parts = changes = None
+    json.dump({"error": "regex scan needs too much memory; narrow the pattern or the filters"},
+              sys.stdout)
 except Exception as e:
     json.dump({"error": "invalid regex: %s" % e}, sys.stdout)
 """
+
+
+# Address space of the child on top of what its input needs.
+_REGEX_CHILD_MEMORY = 512 * 1024 * 1024
 
 
 def _regex_rewrite(pattern, replacement, rows, timeout,
@@ -108,9 +126,10 @@ def _regex_rewrite(pattern, replacement, rows, timeout,
     payload = json.dumps({"pattern": pattern, "replacement": replacement,
                           "max_rows": max_rows, "max_output": max_output,
                           "rows": [[r["id"], r["content"]] for r in rows]})
+    memory = _REGEX_CHILD_MEMORY + 16 * len(payload)
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-S", "-c", _REGEX_CHILD],
+            [sys.executable, "-I", "-S", "-c", _REGEX_CHILD, str(memory)],
             input=payload.encode("ascii"), capture_output=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -1733,7 +1752,8 @@ class Mnemos:
             MNEMOS_BULK_REWRITE_TOKEN_TTL seconds (default 600) and is bound
             to the namespace, the arguments and the exact rows previewed
           - max_affected is clamped to 1..500; above it nothing is written
-          - the replacement (10,000 characters) and the rewritten texts
+          - the pattern (10,000 characters, a regex 2,000), the replacement
+            (10,000) and the rewritten texts
             together (8,000,000) are capped, before the texts are built
           - a result that blanks a whole memory is refused unless allow_blank
           - the previous content of every row goes to memory_history and the
@@ -1752,6 +1772,9 @@ class Mnemos:
 
         if not pattern or not isinstance(pattern, str):
             return fail("pattern is required")
+        longest = BULK_REWRITE_MAX_REGEX if use_regex else BULK_REWRITE_MAX_PATTERN
+        if len(pattern) > longest:
+            return fail(f"pattern is {len(pattern)} characters, the maximum is {longest}")
         if not isinstance(replacement, str):
             return fail("replacement must be a string")
         if len(replacement) > BULK_REWRITE_MAX_REPLACEMENT:

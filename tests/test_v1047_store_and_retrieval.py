@@ -4,6 +4,7 @@ temporary."""
 
 import re
 import sqlite3
+import time
 from datetime import date, timedelta
 
 import numpy as np
@@ -331,6 +332,24 @@ class TestSnippets:  # M-026
         assert chars * 0.9 <= len(plain) <= chars + 6
         assert got.count("⟪needle⟫") == 2
         assert got.startswith("… filler") and got.endswith(" …")
+
+    @pytest.mark.parametrize("chars", [200, 1000])
+    @pytest.mark.parametrize("filler", ["⟪", "⟪a ", "⟪ ⟫", "needle ", "x\x02"])
+    def test_large_hostile_text_is_fast_and_bounded(self, m, chars, filler):
+        put(m.store, "needle " + filler * (200_000 // len(filler)))
+        started = time.perf_counter()
+        got = m.store.get_snippets([1], "needle", chars=chars)[1]
+        assert time.perf_counter() - started < 1
+        assert "⟪needle⟫" in got and len(got) < chars * 3
+
+    def test_match_beyond_the_length_cap_is_found(self, m):
+        got = self.snippet(m, 1000, "filler " * 40_000 + "needle here " + "filler " * 40_000)
+        assert "⟪needle⟫ here" in got and got.startswith("… ") and got.endswith(" …")
+        assert "\x02" not in got and len(got) < 1020
+
+    def test_markers_in_the_text_are_not_matches(self, m):
+        got = self.snippet(m, 1000, "⟪stray⟫ and ⟪ open, needle ⟫")
+        assert got == "⟪stray⟫ and ⟪ open, ⟪needle⟫ ⟫"
 
     def test_short_memory_is_returned_whole(self, m):
         assert self.snippet(m, 1000, "a needle here") == "a ⟪needle⟫ here"

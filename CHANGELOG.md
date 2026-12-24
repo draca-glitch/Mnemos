@@ -40,11 +40,11 @@ that expired or hid the wrong memory.
 - **An expired memory is no duplicate** in the CML subject check either.
 - **A time in `valid_from` or `valid_until` becomes a day.** `valid_from` with a time hid the memory until the next day.
 - **A failed reranker falls back to vector distance** in the duplicate check; its unscored reply counted as 0.5.
-- **`snippet_chars` works above 400.** FTS5's `snippet()` stops at 64 tokens; larger windows are cut from the highlighted text.
+- **`snippet_chars` works above 400.** FTS5's `snippet()` stops at 64 tokens; larger windows are cut from the highlighted text, in one pass and from at most 100,000 characters per hit, so a stored text full of marker characters cannot slow a search down.
 
 ### Resources and hygiene
 - **Search reads the first 4000 characters of a query** (`MNEMOS_SEARCH_QUERY_MAX_CHARS`) and reports `query_truncated`. A very long query blocked the shared server for seconds. The retrieval log keeps 500 characters of it, once per search instead of once per hit.
-- **`memory_bulk_rewrite` checks its limits before building texts,** and has two more: 10,000 characters of replacement, 8,000,000 of output. A dry run could use gigabytes.
+- **`memory_bulk_rewrite` checks its limits before building texts,** and has more of them: 10,000 characters of pattern (2,000 for a regex) and of replacement, 8,000,000 of output. The regex child process also runs under a memory limit where the platform has one. A dry run could use gigabytes.
 - **Access decay lowers only what reads raised,** never below the starting value, in its own namespace, with a history row.
 - **A hard delete removes the memory's history and retrieval-log rows,** which kept its text.
 
