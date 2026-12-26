@@ -49,10 +49,11 @@ them proactively.
 ### Format: CML (Compressed Memory Language)
 - Type prefix on the first line: `D:` decision, `F:` fact/config,
   `L:` learning, `P:` preference, `C:` contact, `W:` warning,
-  `R:` restriction
+  `R:` restriction, `Q:` open question, `T:` todo
 - Relation symbols: `→` leads to / produces, `∵` because, `∴` therefore,
   `@` at / in context of, `✓` confirmed, `✗` wrong, `⚠` caveat,
-  `△` changed from, `↔` mutual relation, `#N` reference memory #N
+  `△` changed from, `↔` mutual relation, `#N` reference memory #N,
+  `?` after a detail that is unconfirmed
 - One fact per line, chain tightly related facts on one line with `;`
 - Keep each memory short. Multi-paragraph prose goes into
   `consolidation_lock: true` entries (runbooks, long docs, code)

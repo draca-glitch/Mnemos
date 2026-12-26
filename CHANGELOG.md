@@ -6,6 +6,21 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.48.0] - 2026-12-26 (CML prefixes Q: and T:, "?" for an unconfirmed detail)
+
+The first part of what @rustytrees proposed in #9: the additions. Nothing that was valid CML before changes its meaning.
+
+### Added
+- **`Q:` for an open question or unconfirmed hypothesis, `T:` for a pending action.** Both are type prefixes like `F:` or `W:`: the dedup looks up their subject, a dated `T:` or `Q:` line is a series, the splitter starts a new statement at them (after `;` or `.`, as for the others), and a memory that opens with one is CML already and is not cemelified again. They are writing conventions and do not set the memory's `type`.
+- **`?` after a detail marks it unconfirmed** (`L: deploy retry → restart the worker ∵ stale lock?`). In a subject it ends the subject, so `F:api? ...` and `F:api ...` are the same subject for the dedup.
+- The `memory_store` tool description, the merge and cemelify prompts and the docs name the two prefixes and the `?`.
+
+### Changed
+- The type prefixes live in one list, `constants.CML_TYPE_PREFIXES`; the splitter and the cemelify filter read it instead of their own copies.
+- `MERGE_SYSTEM` and the cemelify prompt changed by those few words. Fidelity figures in `benchmarks/README.md` were measured with the earlier prompt.
+
+No schema change. Tests: `tests/test_v1048_question_and_todo_prefixes.py`.
+
 ## [10.47.3] - 2026-12-26 (undo needs an operation id, CML subject lookup is literal)
 
 Three bugs reported by @rustytrees (#7, #8, #11).

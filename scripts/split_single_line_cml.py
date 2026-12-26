@@ -49,7 +49,7 @@ import sys
 # after a ';'/'.' terminator. A prefix after a mere space or punctuation is
 # interior content ("free space on C: drive", "(P:prefer ...)") and splitting
 # there shreds the fact in a way the loss guard cannot see.
-_CANDIDATE = re.compile(r"[FDCLPWR]:(?![\\/])")
+_CANDIDATE = re.compile(r"[DCFLPWRQT]:(?![\\/])")
 
 
 def _statement_starts(content):

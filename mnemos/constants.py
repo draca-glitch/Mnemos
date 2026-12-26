@@ -526,6 +526,11 @@ CML_MODE = os.environ.get("MNEMOS_CML_MODE", "on").lower()
 if CML_MODE not in ("on", "off"):
     CML_MODE = "on"
 
+# The type prefixes a CML line may open with: decision, contact, fact,
+# learning, preference, warning, restriction, open question, todo. The one
+# list for dedup, series detection, the splitter and the cemelify filter.
+CML_TYPE_PREFIXES = ("D:", "C:", "F:", "L:", "P:", "W:", "R:", "Q:", "T:")
+
 # --- SQL templates (pre-built from constants above, used by SQLiteStore) ---
 # Parenthesised: callers multiply it by a decay rate.
 DAYS_AGE_SQL = "(julianday('now','localtime') - julianday(COALESCE(m.last_accessed, m.created_at)))"

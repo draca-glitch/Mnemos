@@ -52,10 +52,8 @@ from .constants import (
     BULK_REWRITE_TIMEOUT, BULK_REWRITE_MAX_REPLACEMENT, BULK_REWRITE_MAX_OUTPUT,
     BULK_REWRITE_MAX_PATTERN, BULK_REWRITE_MAX_REGEX,
     SEARCH_LIMIT_MAX, SEARCH_QUERY_MAX_CHARS, _env_int, SNIPPET_CHARS_MIN, SNIPPET_CHARS_MAX,
+    CML_TYPE_PREFIXES,
 )
-
-
-CML_TYPE_PREFIXES = ("D:", "C:", "F:", "L:", "P:", "W:", "R:")
 
 
 _REGEX_CHILD = r"""
@@ -214,7 +212,7 @@ def _extract_cml_subject(content):
     for prefix in CML_TYPE_PREFIXES:
         if first_line.startswith(prefix):
             rest = first_line[len(prefix):].strip()
-            subject = re.split(r'[→∵⚠@△✓✗∅;>\s]', rest)[0].strip()
+            subject = re.split(r'[→∵⚠@△✓✗∅;>?\s]', rest)[0].strip()
             if subject:
                 return prefix[0], subject
     return None, None
@@ -821,7 +819,7 @@ class Mnemos:
                 "methods": {"fts"}, "fts_similarity": d["similarity"],
             }
 
-        # 2) CML subject conflict. Same CML prefix (D:/C:/F:/L:/P:/W:/R:)
+        # 2) CML subject conflict. Same CML prefix (CML_TYPE_PREFIXES)
         # and same subject token in the same project is a strong dedup
         # signal that FTS can miss when the subject is a short, rare token
         # (FTS5 tokenizers drop 1-2 char words, and BM25 under-weights

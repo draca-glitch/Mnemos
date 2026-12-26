@@ -18,6 +18,8 @@ store hot path can import it without pulling in consolidation or numpy.
 import os
 import re
 
+from .constants import CML_TYPE_PREFIXES
+
 # Aligned to the encoder window (~512 tokens for e5-large and the bge family,
 # ~2000-2500 chars):
 # content past that is truncated out of the embedding vector, so larger targets
@@ -128,7 +130,7 @@ def split_content(content, threshold=None, target=None, hard=False):
     return chunks or [content]
 
 
-# A new CML statement begins at a canonical prefix (F:/D:/C:/L:/P:/W:/R:) not
+# A new CML statement begins at a canonical prefix (CML_TYPE_PREFIXES) not
 # immediately followed by a path separator (so a Windows drive letter "C:\"
 # or a "D:/path" URL is not a candidate). A candidate only counts as a real
 # boundary when it sits at the start of the blob or after a statement
@@ -137,7 +139,8 @@ def split_content(content, threshold=None, target=None, hard=False):
 # content ("free space on C: drive", "(P:prefer HE-AAC)"), and splitting
 # there shreds the fact. The loss-guard cannot catch that, it only proves
 # content survives, not that split placement is sane.
-_CML_STATEMENT_CANDIDATE = re.compile(r"[FDCLPWR]:(?![\\/])")
+_CML_STATEMENT_CANDIDATE = re.compile(
+    "[" + "".join(p[0] for p in CML_TYPE_PREFIXES) + r"]:(?![\\/])")
 
 
 def _statement_starts(content):
@@ -167,7 +170,7 @@ def explode_cml_chain(content):
     """Reformat one single-line, prefix-chained CML blob into multi-line
     one-fact-per-line CML, mechanically (stdlib only, no LLM, no DB).
 
-    Splits BEFORE each canonical prefix (F:/D:/C:/L:/P:/W:/R:) that starts a new
+    Splits BEFORE each canonical prefix (CML_TYPE_PREFIXES) that starts a new
     statement, i.e. one at the start of the blob or right after a ';' or '.'
     terminator. A ';' not followed by such a prefix is intra-fact sub-clause
     chaining and stays put, and a prefix glued to interior punctuation or a

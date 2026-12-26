@@ -12,8 +12,9 @@ Classification prompts (WEAVE_SYSTEM, CONTRADICT_SYSTEM, TRIAGE_SYSTEM)
 emit structured labels, not CML, and are unaffected by the mode switch.
 
 CML notation key:
-  D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning
-  Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N
+  D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning,
+  R: restriction, Q: open question, T: todo
+  Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N, and ? after an unconfirmed detail
 """
 
 # --- Phase 1: Dedup Merge ---
@@ -47,7 +48,7 @@ SIZE: output should be shorter than the concatenated inputs (prose compresses we
 
 CONFLICTS: most recent value wins, use △ to mark changed state and briefly note prior value.
 
-CML notation. Prefixes: D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning, R: restriction. Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N (∵=because, ∴=therefore, ~=approximate/uncertain, …=continuation)
+CML notation. Prefixes: D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning, R: restriction, Q: open question, T: todo. Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N ? (∵=because, ∴=therefore, ~=approximate/uncertain, …=continuation, ?=unconfirmed detail)
 
 Put each distinct fact on its OWN line, prefixed with its CML prefix. Do NOT chain distinct facts onto one line; one fact per line keeps the merged memory atomic and splittable. Collapse only exact duplicates. Use ; only to attach a tightly-bound qualifier to the same fact (e.g. a value and its unit), never to pack separate facts together.
 
@@ -82,7 +83,7 @@ SIZE: output should be shorter than the concatenated inputs (redundancy compress
 
 CONFLICTS: most recent value wins, briefly note the prior value.
 
-Write in natural clear English prose. Do NOT use CML prefixes (D:, C:, F:, L:, P:, W:, R:) or relation symbols (→, ∵, ∴, △, ⚠, ↔). Output ONLY the prose text. No explanations, no fencing, no preamble, no self-commentary."""
+Write in natural clear English prose. Do NOT use CML prefixes (D:, C:, F:, L:, P:, W:, R:, Q:, T:) or relation symbols (→, ∵, ∴, △, ⚠, ↔). Output ONLY the prose text. No explanations, no fencing, no preamble, no self-commentary."""
 
 # --- Phase 2: Thematic Weaving ---
 

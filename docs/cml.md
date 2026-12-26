@@ -29,6 +29,10 @@ So Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writ
 | `P:` | Preference / pattern (what the user likes, prefers, repeatedly does) |
 | `W:` | Warning (safety, gotcha, risk) |
 | `R:` | Restriction (hard rule or limit) |
+| `Q:` | Open question or unconfirmed hypothesis (the whole entry is unsettled) |
+| `T:` | Todo, a pending action |
+
+`Q:` and `T:` are writing conventions like the rest (10.48.0). They do not set the memory's `type`: pass `type="todo"` yourself when you want a `T:` line found by type.
 
 ## Relation symbols
 
@@ -45,6 +49,7 @@ So Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writ
 | `✓` | Confirmed, verified, working |
 | `✗` | Failed, broken, negated |
 | `~` | Approximate, uncertain, tentative |
+| `?` | After a detail: unconfirmed (`∵ stale lock?`). A whole entry that is unsettled gets `Q:` |
 | `∅` | None, empty, missing |
 | `…` | Continuation, more, non-exhaustive |
 | `;` `>` | Separators inside a line |

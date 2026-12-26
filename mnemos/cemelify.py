@@ -8,7 +8,7 @@ Used in two places:
      persistence, so memories land already in CML form.
   2. Phase 0.5 of the Nyx cycle (on by default when an LLM is configured):
      scans active memories that either don't start with a CML prefix
-     (F:/D:/C:/L:/P:/W:/R:) or are longer than 800 chars, and rewrites
+     (F:/D:/C:/L:/P:/W:/R:/Q:/T:) or are longer than 800 chars, and rewrites
      each in place.
 
 The LLM call goes through mnemos.consolidation.llm.chat(), so all the env
@@ -22,6 +22,8 @@ dependency for store_memory().
 """
 
 from typing import Optional
+
+from .constants import CML_TYPE_PREFIXES
 
 
 CML_CEMELIFY_SYSTEM = (
@@ -38,6 +40,8 @@ CML_CEMELIFY_SYSTEM = (
     "  P: Preference\n"
     "  W: Warning\n"
     "  R: Restriction (hard rule or limit)\n"
+    "  Q: Open question or unconfirmed hypothesis\n"
+    "  T: Todo (pending action)\n"
     "Preserve every concrete fact, number, name, and identifier from the "
     "source. Drop filler, redundant context, and meta-commentary. If the "
     "source already starts with a CML prefix, return it unchanged. Reply "
@@ -92,6 +96,6 @@ def _needs_cemelify(content: Optional[str]) -> bool:
         return False
     first_line = content.strip().split("\n")[0]
     starts_with_cml = any(
-        first_line.startswith(p) for p in ("F:", "D:", "C:", "L:", "P:", "W:", "R:")
+        first_line.startswith(p) for p in CML_TYPE_PREFIXES
     )
     return not starts_with_cml
