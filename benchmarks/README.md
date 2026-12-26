@@ -189,7 +189,7 @@ The fact-dense subset is the realistic ceiling for most agent-written memories. 
 3. Fact-extract the CML output
 4. LLM-judge which originals survived via a PRESERVED/DROPPED format
 
-Every LLM call goes through `mnemos.consolidation.llm.chat()`, so the configured `MNEMOS_LLM_MODEL` (and `MNEMOS_LLM_MODEL_MERGE` if set) drive the measurement. Fact extraction is cached by content hash; cemelification and matching are cached per (model, content) so swapping the model invalidates only the relevant cache entries.
+Every LLM call goes through `mnemos.consolidation.llm.chat()`, so the configured `MNEMOS_LLM_MODEL` (and `MNEMOS_LLM_MODEL_MERGE` if set) drive the measurement. Every LLM answer is cached under the model that gave it and the exact prompt it was given: fact extraction and matching under the judge model (`MNEMOS_LLM_MODEL`), cemelification under the compressor model and both of its prompts. Swapping a model or editing a prompt asks again for the entries it touches and no others. Cache files written before 10.47.3 are not read any more; delete `benchmarks/cml_fidelity_cache/` to reclaim the space.
 
 ```bash
 # Canonical run (Sonnet 4.6 via DO Gradient in the repo's reference config)

@@ -1293,7 +1293,7 @@ class SQLiteStore(MnemosStore):
     def get_history(self, op_id=None, memory_id=None, limit=200) -> list:
         conn = self._get_conn()
         where, params = "namespace = ?", [self.namespace]
-        if op_id:
+        if op_id is not None:
             where += " AND op_id = ?"
             params.append(op_id)
         if memory_id is not None:
@@ -2041,7 +2041,7 @@ class SQLiteStore(MnemosStore):
         rows = conn.execute(
             "SELECT id, content, project FROM memories "
             "WHERE status='active' AND namespace=? AND project=? "
-            "AND content LIKE ? "
+            "AND content LIKE ? ESCAPE '\\' "
             "AND (valid_until IS NULL OR valid_until > date('now', 'localtime')) "
             "AND (valid_from IS NULL OR valid_from <= date('now', 'localtime')) LIMIT ?",
             (namespace, project, pattern, limit),

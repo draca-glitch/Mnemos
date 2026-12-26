@@ -795,6 +795,19 @@ class Mnemos:
             evolved.append(entry)
         return evolved
 
+    def _cml_subject_matches(self, cml_type, subject, project, limit=5):
+        """Memories of this project that open with the same CML prefix and
+        subject, written "F:subject" or "F: subject". The subject is matched
+        as it stands: its "_" and "%" are no wildcards."""
+        literal = re.sub(r"([\\%_])", r"\\\1", subject)
+        rows = []
+        for gap in ("", " "):
+            if len(rows) < limit:
+                rows += self.store.find_cml_subject_matches(
+                    self.namespace, project, f"{cml_type}:{gap}{literal}%",
+                    limit=limit - len(rows))
+        return rows
+
     def _unified_dedup(self, content, project, tags, mem_type="", layer=""):
         """3-way dedup: FTS + CML + vec → cross-encoder rerank → confidence."""
         candidates = {}
@@ -818,9 +831,7 @@ class Mnemos:
         cml_type, subject = _extract_cml_subject(content)
         if cml_type and subject and CML_MODE != "off":
             try:
-                pattern = f"{cml_type}:{subject}%"
-                rows = self.store.find_cml_subject_matches(
-                    self.namespace, project, pattern, limit=5)
+                rows = self._cml_subject_matches(cml_type, subject, project)
                 for row in rows:
                     mid = row["id"]
                     if mid in candidates:
@@ -2007,6 +2018,8 @@ class Mnemos:
         is itself recorded and can be undone with the op_id it returns."""
         if not getattr(self.store, "supports_history", False):
             return {"error": "this store keeps no history"}
+        if not isinstance(op_id, str) or not op_id.strip():
+            return {"error": "undo needs an operation id (see `mnemos history`)"}
         rows = self.store.get_history(op_id=op_id, limit=1000000)
         if not rows:
             return {"error": f"no history for operation {op_id!r} in namespace {self.namespace!r}"}

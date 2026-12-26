@@ -24,8 +24,9 @@ MNEMOS_LLM_API_KEY, and MNEMOS_LLM_MODEL (+ optional per-phase overrides)
 drive the provider/model choice. Runs without Mnemos being installed as a
 package, just importable from this repo's root.
 
-Fact extraction and matching are cached by content hash in
-`./cml_fidelity_cache/` so reruns are free.
+Every LLM answer is cached in `./cml_fidelity_cache/` under the model that
+gave it and the exact prompt it was given, so reruns are free and an edited
+prompt or another model is asked again.
 
 Usage:
     python cml_fidelity_bench.py                    # full corpus
@@ -47,7 +48,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from mnemos.consolidation.llm import chat as llm_chat, is_configured  # noqa: E402
+from mnemos.consolidation.llm import _get_config, chat as llm_chat, is_configured  # noqa: E402
 from mnemos.consolidation.prompts import MERGE_SYSTEM  # noqa: E402
 
 
@@ -120,6 +121,16 @@ def _hash(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
 
 
+def _key(*parts: str) -> str:
+    """Cache key over parts that stay apart: ["a|b"] is not ["a", "b"]."""
+    return _hash(json.dumps(parts))
+
+
+def _judge_model() -> str:
+    """The model that extracts and matches facts (no per-phase override)."""
+    return _get_config()["model"]
+
+
 def _cache_path(name: str) -> str:
     return os.path.join(CACHE_DIR, name)
 
@@ -130,15 +141,15 @@ def _log(msg: str) -> None:
 
 
 def extract_facts(text: str) -> list:
-    """LLM-extract atomic facts. Cached by hash."""
-    h = _hash(text)
-    cache_file = _cache_path(f"facts_{h}.json")
+    """LLM-extract atomic facts. Cached per judge model and prompt."""
+    user = FACT_EXTRACT_PROMPT.format(text=text)
+    cache_file = _cache_path(f"facts_{_key(_judge_model(), user)}.json")
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             return json.load(f)
 
     result = llm_chat(
-        [{"role": "user", "content": FACT_EXTRACT_PROMPT.format(text=text)}],
+        [{"role": "user", "content": user}],
         max_tokens=800, temperature=0.0,
     )
     if not result:
@@ -154,14 +165,14 @@ def extract_facts(text: str) -> list:
 
 
 def cemelify(prose: str) -> str:
-    """Prose → CML using the production MERGE_SYSTEM prompt. Cached per model."""
-    h = _hash(prose)
-    cache_file = _cache_path(f"cml_{_model_tag()}_{h}.json")
+    """Prose → CML using the production MERGE_SYSTEM prompt. Cached per
+    model and per system and user prompt."""
+    user = CEMELIFY_USER_TEMPLATE.format(prose=prose)
+    cache_file = _cache_path(f"cml_{_model_tag()}_{_key(MERGE_SYSTEM, user)}.json")
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             return json.load(f)["cml"]
 
-    user = CEMELIFY_USER_TEMPLATE.format(prose=prose)
     result = llm_chat(
         [
             {"role": "system", "content": MERGE_SYSTEM},
@@ -182,19 +193,18 @@ def cemelify(prose: str) -> str:
 
 
 def match_facts(originals: list, compressed: str) -> tuple:
-    """LLM-judge which originals survived in compressed. Cached."""
-    key = _hash(compressed + "|" + "||".join(originals))
-    cache_file = _cache_path(f"match_{key}.json")
+    """LLM-judge which originals survived in compressed. Cached per judge
+    model, prompt and fact list."""
+    orig_str = "\n".join(f"- {o}" for o in originals)
+    user = FACT_MATCH_PROMPT.format(originals=orig_str, compressed=compressed)
+    cache_file = _cache_path(f"match_{_key(_judge_model(), user, *originals)}.json")
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             d = json.load(f)
             return d["preserved"], d["dropped"]
 
-    orig_str = "\n".join(f"- {o}" for o in originals)
     result = llm_chat(
-        [{"role": "user", "content": FACT_MATCH_PROMPT.format(
-            originals=orig_str, compressed=compressed,
-        )}],
+        [{"role": "user", "content": user}],
         max_tokens=2000, temperature=0.0,
     )
     if not result:

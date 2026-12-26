@@ -6,6 +6,21 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.47.3] - 2026-12-26 (undo needs an operation id, CML subject lookup is literal)
+
+Three bugs reported by @rustytrees (#7, #8, #11).
+
+### Fixed
+- **`undo` with an empty operation id undid everything.** The history lookup read an empty id as "no filter", so `Mnemos.undo("")` restored the previous values of every operation recorded in the namespace, in one step. `undo` now refuses an id that is empty, blank or not a string, with `force` too, and reads no history first. `history(op_id="")` returns nothing instead of every row; without an id it lists as before. The CLI was not affected by a missing argument (argparse requires it), only by `mnemos undo ""`. (#11)
+- **The CML subject lookup of the dedup took `_` and `%` in a subject as wildcards.** A new `F:my_var ...` was held against `F:myXvar ...` as a duplicate candidate, and a subject with `%` against anything that began the same. The subject is matched as it stands now. (#7)
+- **The CML subject lookup missed the spaced spelling.** A stored `F: api ...` was never found for a new `F:api ...`, because only `F:api` was looked up, while the documented form has the space. Both spellings are looked up, within the same cap of five candidates. (#7)
+- **CML fidelity benchmark: an edited prompt or another judge model reused old answers.** The compression cache was keyed on the prose alone, so a change to `MERGE_SYSTEM` or the user template scored the old output; the match cache had no judge model and no prompt in its key, and the fact cache neither. Each cache is now keyed on the model that answered and the exact prompt it was given. The match key also keeps the facts apart: one fact `a||b` and the two facts `a`, `b` shared an entry. Cache files from before this version are not read any more. (#8)
+
+### Changed
+- Store interface: the pattern of `find_cml_subject_matches` takes a backslash as escape character.
+
+No schema change. Tests: `tests/test_v1047_3_reported_fixes.py`.
+
 ## [10.47.2] - 2026-12-24 (dry runs do not migrate, failed writes roll back)
 
 ### Fixed

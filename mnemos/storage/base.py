@@ -352,9 +352,10 @@ class MnemosStore(ABC):
     ) -> list:
         """Find memories whose content starts with a CML subject pattern.
 
-        pattern is a LIKE pattern (e.g. 'D:foo%'). Returns list of
-        dicts with keys: id, content, project. Default implementation
-        returns an empty list.
+        pattern is a LIKE pattern (e.g. 'D:foo%') with backslash as the
+        escape character, so a literal "_", "%" or backslash is written
+        with a backslash in front. Returns list of dicts with keys: id,
+        content, project. Default implementation returns an empty list.
         """
         return []
 
