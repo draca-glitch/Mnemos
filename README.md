@@ -9,7 +9,7 @@
 > A persistent memory system for AI agents.
 > Named after Mnemosyne (Greek: μνήμη, *memory*).
 
-**Author:** [Mikael Wedlund](https://eastblue.se/mikael-wedlund) (`draca-glitch`)
+**Author:** [Mikael Wedlund](https://draca.com/mikael-wedlund) (`draca-glitch`)
 
 **Runs on any computer. Works with any AI.**
 
