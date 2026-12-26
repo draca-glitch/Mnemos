@@ -50,10 +50,14 @@ them proactively.
 - Type prefix on the first line: `D:` decision, `F:` fact/config,
   `L:` learning, `P:` preference, `C:` contact, `W:` warning,
   `R:` restriction, `Q:` open question, `T:` todo
-- Relation symbols: `→` leads to / produces, `∵` because, `∴` therefore,
-  `@` at / in context of, `✓` confirmed, `✗` wrong, `⚠` caveat,
-  `△` changed from, `↔` mutual relation, `#N` reference memory #N,
-  `?` after a detail that is unconfirmed
+- Signs: `→` leads to / produces, `△` changed from, `@` at / in context of,
+  `~` approximate, `?` after a detail that is unconfirmed, `#N` reference
+  memory #N
+- Everything else in short plain words, not symbols: `because`, `so`,
+  `none`, `not`, `ok`, `done`, `failed`, `rejected`, `from`, `up`, `down`,
+  `>=`, `<=`, `!=`. Say which you mean: `failed` is tried and did not work,
+  `rejected` is decided against. A caveat is its own `W:` line. Older memories may still carry `∵ ∴ ∅ ⚠ ✓ ✗` and
+  friends; read them as before, do not write them
 - One fact per line, chain tightly related facts on one line with `;`
 - Keep each memory short. Multi-paragraph prose goes into
   `consolidation_lock: true` entries (runbooks, long docs, code)

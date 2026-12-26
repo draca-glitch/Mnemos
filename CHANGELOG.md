@@ -6,6 +6,23 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.49.0] - 2026-12-26 (CML writes plain words where a symbol costs more)
+
+BEHAVIOUR CHANGE for writers: the legend no longer teaches `∵ ∴ ∅ ⚠ ≈ ✓ ✗ ← ↔ ↑ ↓ ≥ ≤ ≠` or `>` as a separator. Stored memories are not touched and read as before. The second part of #9 (@rustytrees).
+
+### Changed
+- **The CML legend teaches short plain words in place of the rare symbols**: `because`, `so`, `none`, `not`, `ok`, `done`, `failed`, `rejected`, `from`, `up`, `down`, `>=`, `<=`, `!=`, and a `W:` line for a caveat. `✓` and `✗` get no single replacement: each stood for several things (done, verified, confirmed; failed, rejected, negated) that only the context told apart, and a word says which is meant. The signs that remain are `→ △ @ ~ ? … ; #N`. The reason is token cost, counted with Anthropic's token counter (Claude Fable 5.2 and Haiku 5.5 agree): each of those symbols adds 4 tokens (`⚠` 5) where the word adds 1 or 2, because a rare Unicode symbol has no vocabulary entry and falls back to its bytes. `→` and `…` cost 1 and stay. OpenAI's `o200k_base` charges 1 to 2 for the same symbols; a common word is one token on both. A dense line of seven such symbols went from 42 tokens to 28.
+- `~` means approximate only; uncertain is `?` (10.48.0). `;` is the one separator.
+- The legend is one constant, `constants.CML_LEGEND`, read by the `memory_store` tool description and by `MERGE_SYSTEM`. The merge prompt also names the older symbols and writes the word when it rewrites a memory that carries them, so a store moves over as it is consolidated by the LLM merge; the mechanical merge copies lines as they are.
+
+### Not changed
+- **No memory is converted.** Models read the older symbols without a legend, and `embed.CML_EMBED_MAP` still spells them out for the embedder and the reranker (the map and `CML_MAP_VERSION` are untouched, no re-embedding). On a store of 1,274 active memories a full conversion would have saved about 2,950 tokens while rewriting 397 of them.
+- The dedup still ends a subject at the older symbols.
+- `benchmarks/cml_session.py` keeps its own legend: the published LongMemEval figures were measured with it.
+- Not taken from #9: the `X: subject: claim` slot, `was: ...; now: ...` for `△` (2 tokens against 5 or more) and `fix:`.
+
+`docs/cml.md` has the table of older forms with the counts. The fidelity figures in `benchmarks/README.md` were measured with the earlier merge prompt. Tests: `tests/test_v1049_plain_word_legend.py`.
+
 ## [10.48.0] - 2026-12-26 (CML prefixes Q: and T:, "?" for an unconfirmed detail)
 
 The first part of what @rustytrees proposed in #9: the additions. Nothing that was valid CML before changes its meaning.

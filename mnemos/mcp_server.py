@@ -27,7 +27,7 @@ from . import _resource, __version__
 from .constants import DEFAULT_SELF, DEFAULT_AGENT, SELF_TOKENS, SESSIONS_MAX, agent_slug
 from .constants import (
     DEFAULT_PROJECTS, VALID_TYPES, VALID_LAYERS, VALID_STATUSES, DEFAULT_NAMESPACE,
-    CML_MODE, DEFAULT_TOOL_USAGE_LOG,
+    CML_MODE, DEFAULT_TOOL_USAGE_LOG, CML_LEGEND,
 )
 
 
@@ -37,7 +37,7 @@ _STORE_DESC_CML = (
     "  Use CML (Compressed Memory Language) for: facts, decisions, contacts, configs, preferences, warnings. "
     "CML prefixes: D:(decision) C:(contact) F:(fact) L:(learning) P:(preference) W:(warning) R:(restriction) "
     "Q:(open question) T:(todo). "
-    "Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N, and ? after an unconfirmed detail. "
+    + CML_LEGEND + " A warning is its own W: line. "
     "Dense, one-line-per-fact chains with ;\n"
     "  Use plain prose for: runbooks with ordered steps, long-form reference documents, code blocks, "
     "creative writing, multi-paragraph narrative. These suffer from CML compression. "

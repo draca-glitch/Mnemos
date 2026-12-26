@@ -34,36 +34,48 @@ So Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writ
 
 `Q:` and `T:` are writing conventions like the rest (10.48.0). They do not set the memory's `type`: pass `type="todo"` yourself when you want a `T:` line found by type.
 
-## Relation symbols
+## Signs
 
-| Symbol | Meaning |
+A sign stays a sign only where it costs no more than the word it stands for.
+
+| Sign | Meaning |
 |---|---|
 | `→` | Leads to, results in, points to (causal) |
-| `↔` | Mutual, bidirectional, relates to |
-| `←` | Back-reference, originated from |
-| `∵` | Because, due to (cause) |
-| `∴` | Therefore, so, conclude (logical) |
 | `△` | Changed, superseded, evolved |
-| `⚠` | Warning, risk, gotcha |
 | `@` | At (location, time, host, file) |
-| `✓` | Confirmed, verified, working |
-| `✗` | Failed, broken, negated |
-| `~` | Approximate, uncertain, tentative |
-| `?` | After a detail: unconfirmed (`∵ stale lock?`). A whole entry that is unsettled gets `Q:` |
-| `∅` | None, empty, missing |
+| `~` | Approximate (`~30 ms`) |
+| `?` | After a detail: unconfirmed (`because stale lock?`). A whole entry that is unsettled gets `Q:` |
 | `…` | Continuation, more, non-exhaustive |
-| `;` `>` | Separators inside a line |
+| `;` | Separator inside a line |
+| `×` | Times, by, repeated |
 | `#42` | Reference to memory ID 42 |
 
-## Quantitative shorthand
+## Plain words for the rest
 
-| Symbol | Meaning |
-|---|---|
-| `≥` `≤` | At least, at most |
-| `≈` | Approximately |
-| `≠` | Not equal, differs from |
-| `↑` `↓` | Increased / decreased |
-| `×` | Times, by, repeated |
+Everything else is written as a short plain word: `because`, `so`, `none`, `not`, `ok`, `done`, `failed`, `rejected`, `from`, `up`, `down`, `>=`, `<=`, `!=`. A caveat is its own `W:` line. These need no legend, which is the point.
+
+A word also says which thing is meant. The old `✗` stood for failed (tried, did not work), rejected (decided against) and plain negation at once, and `✓` for done, verified and confirmed; only the context told them apart. Write the one you mean.
+
+## Older forms (before 10.49.0)
+
+Until 10.49.0 CML taught a symbol for each of these. Counting tokens showed that the symbols were the expensive part: a rare Unicode symbol has no entry in a tokenizer's vocabulary and falls back to its bytes, while a common word is one token everywhere. Measured with Anthropic's token counter (Claude Fable 5.2 and Haiku 5.5 agree); OpenAI's `o200k_base` charges 1 to 2 tokens for the same symbols, so the gap depends on the tokenizer and the word is the safe choice.
+
+| Older symbol | Tokens (Claude) | Write now | Tokens (Claude) |
+|---|---|---|---|
+| `∵` | 4 | `because` | 1 |
+| `∴` | 4 | `so` | 1 |
+| `∅` | 4 | `none` | 1 |
+| `⚠` | 5 | a `W:` line, or `warning` | 2 |
+| `✓` | 4 | the one meant: `ok`, `done`, `verified`, `confirmed` | 1 to 4 |
+| `✗` | 4 | the one meant: `failed`, `rejected`, `wrong`, `not` | 1 to 3 |
+| `≈` | 4 | `~` | 3 |
+| `←` | 2 | `from` | 1 |
+| `↔` | 4 | `<->` | 3 |
+| `↑` `↓` | 4 | `up` `down` | 1 |
+| `≥` `≤` `≠` | 4 | `>=` `<=` `!=` | 2, 2, 1 |
+| `>` as a separator | 1 | `;` | 1 |
+
+Memories written with the older symbols stay as they are. Models read them without being told, and the operator map (below) still spells them out for the embedder and the reranker, so old and new forms retrieve alike. Nothing converts a store; the merge prompt writes the word when it rewrites a memory anyway.
 
 ## Less tokens, same detail (for any reader)
 
@@ -85,16 +97,16 @@ Verbose prose (73 tokens, cl100k_base):
 ```
 
 ```
-CML (39 tokens, cl100k_base):
+CML (38 tokens, cl100k_base):
 
 "L: Stripe webhook sig verification needs raw body @FastAPI (3 tries)
- ∵ middleware consumed body stream → fix: disable body parsing
+ because middleware consumed body stream → fix: disable body parsing
  for /webhooks/stripe via custom dependency override"
 ```
 
-**About 47% fewer tokens. Zero *actual* information lost.** Every entity, every cause, every fix, every constraint is still there, including the gotcha context (`(3 tries)`) and the FastAPI mechanism name (`override`). What got dropped was English filler ("currently", "the", "approximately", "based on") that carries no semantic weight. The `L:` prefix tells the AI this is a learning. The `∵` tells it the next clause is the cause. The `→` tells it the next clause is the resolution. An LLM reading this gets exactly the same actionable knowledge it would get from the prose version, and you paid roughly half the context budget for it.
+**About 48% fewer tokens. Zero *actual* information lost.** Every entity, every cause, every fix, every constraint is still there, including the gotcha context (`(3 tries)`) and the FastAPI mechanism name (`override`). What got dropped was English filler ("currently", "the", "approximately", "based on") that carries no semantic weight. The `L:` prefix tells the AI this is a learning. The `∵` tells it the next clause is the cause. The `→` tells it the next clause is the resolution. An LLM reading this gets exactly the same actionable knowledge it would get from the prose version, and you paid roughly half the context budget for it.
 
-How much CML actually shrinks the input depends on how much filler the input had. A technical sentence like the Stripe one above still has narrative glue ("After three failed attempts...", "I learned that...", "The solution was to...") and condenses by about 47%. Longer narrative prose with more connective tissue ("I was sitting at my desk thinking about...", "as I was saying...", "in any case...") condenses harder, up to about **61%** smaller in the bench (gpt-4o on narrative inputs lands at 0.39× at 90.6% preservation; the four top Claude/OpenAI-budget tiers cluster in the 0.48–0.59× range at 92–100% preservation). Fact-dense prose that already reads like a production memory entry (short, already minimal on filler) has less room to shrink: the CML fidelity bench in `benchmarks/` measures 14% to 26% savings against that kind of input, depending on the model doing the cemelification. Across realistic mixed memory inputs, expect savings anywhere in the **14% to ~60%** range depending on how narrative-vs-dense the original text was. The denser your prose, the smaller the win; the more it sounds like English narrative, the bigger the win.
+How much CML actually shrinks the input depends on how much filler the input had. A technical sentence like the Stripe one above still has narrative glue ("After three failed attempts...", "I learned that...", "The solution was to...") and condenses by about 48%. Longer narrative prose with more connective tissue ("I was sitting at my desk thinking about...", "as I was saying...", "in any case...") condenses harder, up to about **61%** smaller in the bench (gpt-4o on narrative inputs lands at 0.39× at 90.6% preservation; the four top Claude/OpenAI-budget tiers cluster in the 0.48–0.59× range at 92–100% preservation). Fact-dense prose that already reads like a production memory entry (short, already minimal on filler) has less room to shrink: the CML fidelity bench in `benchmarks/` measures 14% to 26% savings against that kind of input, depending on the model doing the cemelification. Across realistic mixed memory inputs, expect savings anywhere in the **14% to ~60%** range depending on how narrative-vs-dense the original text was. The denser your prose, the smaller the win; the more it sounds like English narrative, the bigger the win.
 
 Now multiply that ratio across 1,000 active memories returned in briefings, search results, session priming, and Nyx cycle synthesis runs over months. The compounding token savings are not a rounding error; they are the difference between an AI that has plenty of context budget for actual reasoning and one that spends most of its window re-reading bookkeeping.
 

@@ -72,7 +72,8 @@ def test_new_prefixes_are_cml_already(text):
 
 def test_the_writer_is_told_about_them():
     from mnemos.mcp_server import _STORE_DESC_CML
-    for text in (_STORE_DESC_CML, prompts.MERGE_SYSTEM, prompts.__doc__):
+    for text in (_STORE_DESC_CML, prompts.MERGE_SYSTEM):
         assert "Q:" in text and "T:" in text and "?" in text
+    assert "Q:" in prompts.__doc__ and "T:" in prompts.__doc__
     for prefix in constants.CML_TYPE_PREFIXES:
         assert prefix in prompts.MERGE_SYSTEM_PROSE

@@ -531,6 +531,26 @@ if CML_MODE not in ("on", "off"):
 # list for dedup, series detection, the splitter and the cemelify filter.
 CML_TYPE_PREFIXES = ("D:", "C:", "F:", "L:", "P:", "W:", "R:", "Q:", "T:")
 
+# What a CML writer is taught beside the prefixes: the memory_store tool
+# description and the merge prompt both read this. A sign stays a sign only
+# where it is as cheap as a word: counted on Claude's tokenizer a rare
+# Unicode symbol (the old because, therefore, none, check and cross marks,
+# the comparison signs) costs 4 tokens against 1 or 2 for the word, since it
+# has no vocabulary entry and falls back to its bytes. A common word is one
+# token on every tokenizer. Memories written before 10.49.0 keep those
+# symbols; they are read as before and embed.CML_EMBED_MAP still spells
+# them out for the models. The check and the cross each stood for several
+# things (done, verified, confirmed; failed, rejected, negated), which only
+# the context told apart: a word says which one is meant, so the legend
+# offers the words and names no single replacement for either mark.
+CML_LEGEND = (
+    "Signs: \u2192 \u25b3(changed) @ ~(approximate) ?(unconfirmed) \u2026 ; #N. "
+    "Otherwise short plain words, not symbols: because, so, none, not, ok, done, "
+    "failed, rejected, from, up, down, >= <= !=."
+)
+# The symbols the legend taught before 10.49.0, for a rewriter that meets them.
+CML_LEGACY_SYMBOLS = "\u2235 \u2234 \u2205 \u26a0 \u2248 \u2713 \u2717 \u2190 \u2194 \u2191 \u2193 \u2265 \u2264 \u2260"
+
 # --- SQL templates (pre-built from constants above, used by SQLiteStore) ---
 # Parenthesised: callers multiply it by a decay rate.
 DAYS_AGE_SQL = "(julianday('now','localtime') - julianday(COALESCE(m.last_accessed, m.created_at)))"

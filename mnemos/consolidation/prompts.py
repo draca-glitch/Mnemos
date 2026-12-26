@@ -14,8 +14,11 @@ emit structured labels, not CML, and are unaffected by the mode switch.
 CML notation key:
   D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning,
   R: restriction, Q: open question, T: todo
-  Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N, and ? after an unconfirmed detail
+  Signs and words: constants.CML_LEGEND (10.49.0: plain short words where a
+  symbol costs more tokens; memories from before keep their symbols)
 """
+
+from ..constants import CML_LEGEND, CML_LEGACY_SYMBOLS
 
 # --- Phase 1: Dedup Merge ---
 
@@ -48,7 +51,7 @@ SIZE: output should be shorter than the concatenated inputs (prose compresses we
 
 CONFLICTS: most recent value wins, use △ to mark changed state and briefly note prior value.
 
-CML notation. Prefixes: D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning, R: restriction, Q: open question, T: todo. Symbols: → ↔ ← ∵ ∴ △ ⚠ @ ✓ ✗ ~ ∅ … ; > #N ? (∵=because, ∴=therefore, ~=approximate/uncertain, …=continuation, ?=unconfirmed detail)
+CML notation. Prefixes: D: decision, C: contact, F: config/fact, L: learning, P: preference, W: warning, R: restriction, Q: open question, T: todo. """ + CML_LEGEND + """ (… = continuation.) Input memories may still use the older symbols """ + CML_LEGACY_SYMBOLS + """: keep the meaning and write the word (because, so, none, warning, ~, from, <->, up, down, >=, <=, !=). \u2713 and \u2717 each have several meanings: write the one the memory means (ok, done, verified or confirmed; failed, rejected, wrong or not), and keep the mark when the memory does not tell.
 
 Put each distinct fact on its OWN line, prefixed with its CML prefix. Do NOT chain distinct facts onto one line; one fact per line keeps the merged memory atomic and splittable. Collapse only exact duplicates. Use ; only to attach a tightly-bound qualifier to the same fact (e.g. a value and its unit), never to pack separate facts together.
 

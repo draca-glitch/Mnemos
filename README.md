@@ -256,7 +256,7 @@ The profiles are cumulative, not exclusive: flipping `MNEMOS_LLM_*` on at any po
 
 ## CML: token-minimal memory format
 
-Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writing memories. CML is not a parser, schema, or compressor; it's a tiny set of prefixes and symbols (`F:`, `D:`, `L:`, `→`, `∵`, `@`, etc.) that lets the writer pack common semantic patterns into the smallest number of tokens that still preserves meaning. Every token stays recognizable English, so FTS5, the bi-encoder, and the cross-encoder all see text they can handle.
+Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writing memories. CML is not a parser, schema, or compressor; it's a tiny set of prefixes and symbols (`F:`, `D:`, `L:`, `→`, `@`, `~`, etc.) that lets the writer pack common semantic patterns into the smallest number of tokens that still preserves meaning. Every token stays recognizable English, so FTS5, the bi-encoder, and the cross-encoder all see text they can handle.
 
 Realistic compression: 14% on already-dense fact entries, up to 60% on narrative prose. Full grammar, fidelity benchmarks, and the "compression vs efficient language" rationale in [docs/cml.md](docs/cml.md).
 
