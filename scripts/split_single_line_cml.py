@@ -11,7 +11,7 @@ WHAT / WHY
 
 HOW (safe by construction)
   - The split is mechanical: stdlib only, NO LLM. It breaks before each
-    canonical prefix (F:/D:/C:/L:/P:/W:/R:) that starts a new statement; a ';'
+    canonical prefix (F:/D:/C:/L:/P:/W:/R:/Q:/T:) that starts a new statement; a ';'
     NOT followed by a prefix stays intra-fact, so a single fact is never
     shredded. (Same logic as mnemos.splitter.explode_cml_chain, inlined here so
     this runs on boxes whose mnemos predates that function.)

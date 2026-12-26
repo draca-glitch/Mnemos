@@ -45,7 +45,7 @@ PROMPT = """Translate this memory record to English.
 
 Rules:
 - Preserve the line structure exactly: same number of lines, same order.
-- Do NOT translate or alter: CML prefixes (F:, D:, C:, L:, P:, W:, R:), symbols, names of people/products/places, file paths, code, commands, numbers, numeric dates and timestamps, version strings, technical identifiers, tags.
+- Do NOT translate or alter: CML prefixes (F:, D:, C:, L:, P:, W:, R:, Q:, T:), symbols, names of people/products/places, file paths, code, commands, numbers, numeric dates and timestamps, version strings, technical identifiers, tags.
 - DO translate month and weekday names and label words.
 - Direct quotes (text inside quotation marks of any kind) stay VERBATIM in the original language.
 - Terms of art, legal identifiers, and institution names stay in the original language when they are the canonical term (optionally add a one-time English gloss in parentheses).

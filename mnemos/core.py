@@ -512,7 +512,7 @@ class Mnemos:
                     counts[cls] = counts.get(cls, 0) + 1
                 parts = ", ".join(f"{n} {cls}" for cls, n in counts.items())
                 result["contradiction_warning"] = (
-                    f"⚠ relationship flag(s) detected: {parts}. Review conflicting memories."
+                    f"Warning: relationship flag(s) detected: {parts}. Review conflicting memories."
                 )
 
         # Dated-series evolution (v10.43.0): a newer entry of the same

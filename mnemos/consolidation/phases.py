@@ -1061,7 +1061,7 @@ def store_bridge_insight(conn, mid_a, mid_b, insight, namespace=None):
     if CML_MODE == "off":
         content = f"Bridge between memory #{mid_a} and #{mid_b}: {insight}"
     else:
-        content = f"L: Bridge #{mid_a}↔#{mid_b}: {insight}"
+        content = f"L: Bridge #{mid_a}<->#{mid_b}: {insight}"
     # Episodic layer (v10.17.0): bridges are derivative content and earn
     # permanence through retrieval; unretrieved ones decay at the episodic
     # half-life instead of squatting in the semantic tier forever.

@@ -70,11 +70,12 @@ mnemos doctor
 
 Mnemos stores memories in CML (Compressed Memory Language), a token-minimal format:
 
-- Type prefixes: `D:` decision, `C:` contact, `F:` fact, `L:` learning, `P:` preference, `W:` warning
-- Relation symbols: `→` leads to, `∵` because, `∴` therefore, `⚠` caveat, `@` at/context, `✓` confirmed, `✗` wrong
+- Type prefixes: `D:` decision, `C:` contact, `F:` fact, `L:` learning, `P:` preference, `W:` warning, `R:` restriction, `Q:` open question, `T:` todo
+- Signs: `→` leads to, `△` changed, `@` at/context, `~` approximate, `?` unconfirmed
+- Everything else in short plain words: `because`, `so`, `none`, `not`, `ok`, `done`, `failed`, `rejected`
 - One line per fact, chain with `;`
 
-Example: `D:use sqlite-vec over pgvector ∵ embedded single-user @2026-02-13`
+Example: `D:use sqlite-vec over pgvector because embedded single-user @2026-02-13`
 
 Stores prose too, but the Nyx cycle will cemelify it over time. See [README §CML](README.md#cml-token-minimal-memory-format) for details.
 

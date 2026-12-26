@@ -41,7 +41,7 @@ CML_CEMELIFY_SYSTEM = (
     "  W: Warning\n"
     "  R: Restriction (hard rule or limit)\n"
     "  Q: Open question or unconfirmed hypothesis\n"
-    "  T: Todo (pending action)\n"
+    "  T: Todo (one action still to be done; not a step of a procedure, not a standing rule)\n"
     "Preserve every concrete fact, number, name, and identifier from the "
     "source. Drop filler, redundant context, and meta-commentary. If the "
     "source already starts with a CML prefix, return it unchanged. Reply "

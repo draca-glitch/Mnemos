@@ -6,6 +6,25 @@ before being open-sourced as Mnemos in this repo.
 
 ## [Unreleased]
 
+## [10.49.1] - 2026-12-26 (T: is one pending action; fidelity benchmark allowance; old-symbol leftovers)
+
+Follow-up to 10.49.0, found by running the CML fidelity benchmark on the new merge prompt. No schema change, no stored memory is touched.
+
+### Fixed
+- **The CML fidelity benchmark cut reasoning models off mid-answer.** `benchmarks/cml_fidelity_bench.py` gave the rewrite `max(512, 1.2 x prose chars)` output tokens and the two judge calls 800 and 2000. A model that reasons before it answers spends that budget on the reasoning, so the rewrite came back after about 30 characters and the cut text was scored as lost facts (Claude Haiku 5.5: one memory at 1 of 8 facts, 95.7% overall where a clean run gives 98.6 to 99.5%). All three calls now get the production roof, `llm_max_tokens()` (`MNEMOS_LLM_MAX_TOKENS[_MERGE]`, default 10000), or the length of the text when that is larger, the same rule the merge phase uses.
+- **`T:` was written for things that are not todos.** With the 10.48.0 prefix in the merge prompt, a runbook came back as seven `T:` lines (its title and six steps) and a standing rule ("double-check APP_ENV before any migrate") as an eighth. The merge prompt, the cemelify prompt, the `memory_store` description and the docs now say what `T:` is: one action still waiting to be done. Steps of a procedure stay `F:` lines in their order, a rule that always holds is `R:` or `P:`. Measured after the change: no `T:` line in the 20 benchmark memories, the runbook is numbered `F:` lines.
+- **Mnemos itself still wrote two of the older symbols.** A weave bridge memory was stored as `L: Bridge #a↔#b: ...` and is now `L: Bridge #a<->#b: ...`; the `contradiction_warning` in a store result began with `⚠` and now begins with `Warning:`. Bridges already stored keep their text.
+- `QUICKSTART.md` still taught the legend from before 10.49.0 (`∵ ∴ ⚠ ✓ ✗`, six prefixes) and its example used `∵`. It now shows the nine prefixes, the signs and the plain words.
+- The two store-translation prompts (`scripts/translate_store_english.py`, `benchmarks/nli-bench/translate.py`) listed the prefixes they must leave alone without `Q:` and `T:`; the docstring of `scripts/split_single_line_cml.py` likewise.
+
+### Added
+- `benchmarks/cml_fidelity_haiku55.json` and a Claude Haiku 5.5 row in `benchmarks/README.md`: 98.6% of 207 facts kept at 0.91x, measured with this release's merge prompt. The other rows were measured with earlier prompts and are not re-run.
+
+### Left as they are, on purpose
+- The older symbols in `embed.CML_EMBED_MAP`, in the dedup's subject split, in the merge phase's negation check and in `constants.CML_LEGACY_SYMBOLS` are what keeps memories from before 10.49.0 working.
+- `benchmarks/cml_session.py` keeps its own legend (the published LongMemEval figures were measured with it), and `benchmarks/nli-bench/translate.py` still names the symbols it must not alter.
+- `✓ ✗ ≥ ≈ ↔` and arrows in tables, formulas and diagrams of the prose docs are ordinary typography, not CML.
+
 ## [10.49.0] - 2026-12-26 (CML writes plain words where a symbol costs more)
 
 BEHAVIOUR CHANGE for writers: the legend no longer teaches `∵ ∴ ∅ ⚠ ≈ ✓ ✗ ← ↔ ↑ ↓ ≥ ≤ ≠` or `>` as a separator. Stored memories are not touched and read as before. The second part of #9 (@rustytrees).

@@ -32,7 +32,7 @@ PROMPT = """Translate this memory record to English.
 
 Rules:
 - Preserve the line structure exactly: same number of lines, same order.
-- Do NOT translate or alter: CML prefixes (F:, D:, C:, L:, P:, W:, R:), symbols (→ ↔ ∴ ⚠ ✓ ✗), names of people/products/places, file paths, code, commands, numbers, dates, version strings, technical identifiers.
+- Do NOT translate or alter: CML prefixes (F:, D:, C:, L:, P:, W:, R:, Q:, T:), symbols (→ ↔ ∴ ⚠ ✓ ✗), names of people/products/places, file paths, code, commands, numbers, dates, version strings, technical identifiers.
 - Translate ONLY the natural-language prose. Text already in English stays untouched.
 - Output ONLY the translated record, nothing else.
 

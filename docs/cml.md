@@ -30,7 +30,7 @@ So Mnemos uses **CML (Condensed Memory Language)** as a soft convention for writ
 | `W:` | Warning (safety, gotcha, risk) |
 | `R:` | Restriction (hard rule or limit) |
 | `Q:` | Open question or unconfirmed hypothesis (the whole entry is unsettled) |
-| `T:` | Todo, a pending action |
+| `T:` | Todo: one action still to be done. Not a step of a procedure (those stay `F:` lines in order, or prose) and not a standing rule (`R:` or `P:`) |
 
 `Q:` and `T:` are writing conventions like the rest (10.48.0). They do not set the memory's `type`: pass `type="todo"` yourself when you want a `T:` line found by type.
 

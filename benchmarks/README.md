@@ -204,12 +204,15 @@ Results from this repo (sorted by overall preservation). Each model row reports 
 | Model | Dense (15 memories, 145 facts) | Narrative (5 memories, 64 facts) | Overall (20 memories, 209 facts) | Source |
 |---|---|---|---|---|
 | Claude Opus 4.6 | 100.0% @ 0.86× | 100.0% @ **0.59×** | **100.0%** @ 0.79× | [`cml_fidelity_opus.json`](cml_fidelity_opus.json) |
+| Claude Haiku 5.5 (10.49.1 prompt) ¹ | 98.6% @ 0.99× | 98.4% @ 0.67× | 98.6% @ 0.91× | [`cml_fidelity_haiku55.json`](cml_fidelity_haiku55.json) |
 | Claude Sonnet 4.6 | 100.0% @ 0.78× | 93.8% @ **0.52×** | 98.1% @ 0.71× | [`cml_fidelity_sonnet.json`](cml_fidelity_sonnet.json) |
 | Claude Haiku 4.5 | 97.9% @ 0.74× | 98.4% @ **0.55×** | 98.1% @ 0.69× | [`cml_fidelity_haiku.json`](cml_fidelity_haiku.json) |
 | gpt-4o (full) | 98.6% @ 0.78× | 90.6% @ **0.39×** | 96.2% @ 0.68× | [`cml_fidelity_gpt4o.json`](cml_fidelity_gpt4o.json) |
 | gpt-4o-mini | 96.6% @ 0.85× | 92.2% @ **0.48×** | 95.2% @ 0.75× | [`cml_fidelity_gpt4o_mini.json`](cml_fidelity_gpt4o_mini.json) |
 | Llama 3.3-70B | 94.5% @ 0.85× | 75.0% @ 0.60× | 88.5% @ 0.79× | [`cml_fidelity_llama70b.json`](cml_fidelity_llama70b.json) |
 | Qwen3-32B (partial 9/20) | 62.2% @ 0.57× | 96.2% @ 0.56× | 80.6% @ 0.57× | [`cml_fidelity_qwen3.json`](cml_fidelity_qwen3.json) |
+
+¹ Measured 2026-12-26 with the merge prompt of 10.49.1 (plain words in place of the rare symbols, see [docs/cml.md](../docs/cml.md)); every other row was measured with earlier prompts and is not re-run. Haiku 5.5 also extracted and judged the facts in this row, which is why it counts 207 facts (143 of 145 dense, 61 of 62 narrative) where the others count 209. One run; single runs of the same model on the merge prompts of 10.47.3, 10.49.0 and 10.49.1 landed at 99.0%, 99.5% and 98.6%, so read a difference of a fact or two as noise. It wrote none of the older symbols.
 | Minimax m2.5 (partial 19/20) | 59.4% @ 0.67× | 42.2% @ 0.56× | 54.0% @ 0.64× | [`cml_fidelity_minimax.json`](cml_fidelity_minimax.json) |
 
 **Short version if you are on Claude:** every Claude tier lands at or above 98% overall preservation. Opus is a clean sweep (100% on every memory in both subsets); Sonnet and Haiku tie at 98.1% overall with different distributions (Sonnet stronger on dense, Haiku stronger on narrative). There is no accuracy reason to run a non-Claude model for the cemelification path on a Claude-driven deployment; pick on cost.

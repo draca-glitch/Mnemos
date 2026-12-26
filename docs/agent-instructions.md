@@ -49,7 +49,8 @@ them proactively.
 ### Format: CML (Compressed Memory Language)
 - Type prefix on the first line: `D:` decision, `F:` fact/config,
   `L:` learning, `P:` preference, `C:` contact, `W:` warning,
-  `R:` restriction, `Q:` open question, `T:` todo
+  `R:` restriction, `Q:` open question, `T:` todo (one pending action,
+  not a procedure step or a standing rule)
 - Signs: `→` leads to / produces, `△` changed from, `@` at / in context of,
   `~` approximate, `?` after a detail that is unconfirmed, `#N` reference
   memory #N

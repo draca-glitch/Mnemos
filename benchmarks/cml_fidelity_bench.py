@@ -50,6 +50,7 @@ if _REPO_ROOT not in sys.path:
 
 from mnemos.consolidation.llm import _get_config, chat as llm_chat, is_configured  # noqa: E402
 from mnemos.consolidation.prompts import MERGE_SYSTEM  # noqa: E402
+from mnemos.constants import llm_max_tokens  # noqa: E402
 
 
 def _model_tag() -> str:
@@ -140,6 +141,14 @@ def _log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
+def _allowance(need: int, phase: str = None) -> int:
+    """Output allowance for one call: the production roof, or more when the
+    text needs it. A model that reasons before it answers spends this budget
+    on the reasoning too, so a small fixed roof cuts its answer short and the
+    cut answer is then scored as lost facts."""
+    return max(llm_max_tokens(phase), need)
+
+
 def extract_facts(text: str) -> list:
     """LLM-extract atomic facts. Cached per judge model and prompt."""
     user = FACT_EXTRACT_PROMPT.format(text=text)
@@ -150,7 +159,7 @@ def extract_facts(text: str) -> list:
 
     result = llm_chat(
         [{"role": "user", "content": user}],
-        max_tokens=800, temperature=0.0,
+        max_tokens=_allowance(800), temperature=0.0,
     )
     if not result:
         return []
@@ -178,7 +187,7 @@ def cemelify(prose: str) -> str:
             {"role": "system", "content": MERGE_SYSTEM},
             {"role": "user", "content": user},
         ],
-        max_tokens=max(512, int(len(prose) * 1.2)),
+        max_tokens=_allowance(len(prose), "MERGE"),
         temperature=0.2,
         phase="MERGE",
     )
@@ -205,7 +214,7 @@ def match_facts(originals: list, compressed: str) -> tuple:
 
     result = llm_chat(
         [{"role": "user", "content": user}],
-        max_tokens=2000, temperature=0.0,
+        max_tokens=_allowance(2000), temperature=0.0,
     )
     if not result:
         return [], list(originals)

@@ -36,7 +36,7 @@ _STORE_DESC_CML = (
     "FORMAT GUIDANCE, when to use CML vs prose:\n"
     "  Use CML (Compressed Memory Language) for: facts, decisions, contacts, configs, preferences, warnings. "
     "CML prefixes: D:(decision) C:(contact) F:(fact) L:(learning) P:(preference) W:(warning) R:(restriction) "
-    "Q:(open question) T:(todo). "
+    "Q:(open question) T:(todo, one pending action). "
     + CML_LEGEND + " A warning is its own W: line. "
     "Dense, one-line-per-fact chains with ;\n"
     "  Use plain prose for: runbooks with ordered steps, long-form reference documents, code blocks, "
